@@ -1,9 +1,14 @@
 import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import type { Vm, VmQuotaOverride, VmQuotaView } from '@/types/panel-vm'
+import type { Vm } from '@/types/panel-vm'
 import { SlidersHorizontal } from 'lucide-react'
 import { toast } from 'sonner'
-import { patchVm, type VmPatch } from '@/lib/api'
+import {
+  graduateVmWarmup,
+  patchVm,
+  startVmWarmup,
+  type VmPatch,
+} from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { seatTitle } from '@/lib/vm-status'
@@ -18,9 +23,19 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { SEAT_CAP_MAX, SeatCells } from '@/components/scheduler-viz'
+import { SeatCells } from '@/components/scheduler-viz'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { ChipGroup } from '@/features/settings/scheduler-controls'
+import { NodePoolBadges } from '@/features/pools/node-pool-badges'
+import { WeightTierBadge } from '@/features/pools/pool-badges'
+import {
+  DAILY_SESSION_LIMIT_MAX,
+  DAILY_SESSION_STEPS,
+} from '@/features/settings/quota-values'
+import {
+  ChipGroup,
+  FamilyLimitSelect,
+  StepperSetting,
+} from '@/features/settings/scheduler-controls'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import {
   CONC_STEPS,
@@ -30,6 +45,26 @@ import {
   withCurrent,
 } from '@/features/vm/scheduling-steps'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import {
+  DAY_LABELS,
+  DAY_PRESET_DAYS,
+  DEFAULT_SLOT_WEIGHT,
+  HHMM,
+  LEVELS,
+  QUOTA_FIELDS,
+  SLOT_WEIGHT_MAX,
+  SLOT_WEIGHT_MIN,
+  WEIGHT_STEPS,
+  dayPreset,
+  draftOf,
+  fmtQuota,
+  overrideCount,
+  patchOf,
+  sortedDays,
+  type Draft,
+  type Knob,
+  type QuotaKey,
+} from './vm-scheduling-model'
 
 function shortSession(id: string) {
   if (id.length <= 18) return id
@@ -58,204 +93,13 @@ function SeatSessionList({ sessions }: { sessions: Vm['seat_sessions'] }) {
                 ? '粘性'
                 : '占用'}
             {Number(seat.inflight) > 1 ? ` ×${seat.inflight}` : ''}
+            {seat.subagents_max != null
+              ? ` · 子代理 ${seat.subagents_running ?? 0}/${seat.subagents_max} · 排队 ${seat.subagents_queued ?? 0}`
+              : ''}
           </span>
         </li>
       ))}
     </ul>
-  )
-}
-
-type Knob<T> = { own: boolean; value: T }
-type QuotaKey = keyof VmQuotaView
-type Draft = {
-  seats: Knob<number>
-  conc: Knob<number>
-  rpm: Knob<number>
-  sessions: Knob<number>
-  /** 'auto' = 按 7D 重置倒计时自动算；数字 = 手动 1–10。 */
-  level: 'auto' | number
-  quota: Record<QuotaKey, Knob<number | boolean>>
-  /** 工作时段；own=false = 跟随全局（24h 接单）。timezone 是已钉住的值，面板不改但要原样带回。 */
-  hours: {
-    own: boolean
-    start: string
-    end: string
-    days: number[]
-    timezone?: string
-  }
-}
-
-const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6]
-const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/
-const DAY_LABELS = ['日', '一', '二', '三', '四', '五', '六']
-
-const QUOTA_FIELDS: { key: QuotaKey; label: string; desc: string }[] = [
-  { key: 'limit_5h', label: '5h 闸线', desc: '5h 用量到这里写成受限并切号' },
-  { key: 'limit_7d', label: '7d 闸线', desc: '7d 用量到这里写成受限并切号' },
-  { key: 'block_on_5h', label: '5h 闸生效', desc: '关掉后不按 5h 拦截' },
-  { key: 'block_on_7d', label: '7d 闸生效', desc: '关掉后不按 7d 拦截' },
-  {
-    key: 'weekly_split',
-    label: '周仓拆分',
-    desc: '7d 一半留给 Fable（实验）',
-  },
-]
-
-const LEVELS = Array.from({ length: 10 }, (_, i) => i + 1)
-
-function isRatio(key: QuotaKey) {
-  return key === 'limit_5h' || key === 'limit_7d'
-}
-
-function fmtQuota(key: QuotaKey, value: unknown): string {
-  if (isRatio(key)) return `${Math.round(Number(value) * 100)}%`
-  return value ? '开' : '关'
-}
-
-function draftOf(vm: Vm): Draft {
-  const inherited = vm.scheduling_inherited
-  const override = vm.quota_override || {}
-  const quotaBase = vm.quota_inherited
-  const quota = Object.fromEntries(
-    QUOTA_FIELDS.map(({ key }) => {
-      const own = override[key] != null
-      const raw = own ? override[key] : quotaBase?.[key]
-      const value = isRatio(key)
-        ? Math.round(Number(raw ?? 0.85) * 100)
-        : Boolean(raw)
-      return [key, { own, value }]
-    })
-  ) as Draft['quota']
-  return {
-    seats: {
-      own: vm.session_slots_override === true,
-      value: Number(
-        vm.session_slots ?? inherited?.session_slots ?? SEAT_CAP_MAX
-      ),
-    },
-    conc: {
-      own: vm.concurrency_override === true,
-      value: Number(vm.max_concurrency ?? inherited?.max_concurrency ?? 2),
-    },
-    rpm: {
-      own: vm.rpm_override === true,
-      value: Number(vm.max_rpm ?? inherited?.max_rpm ?? 0),
-    },
-    sessions: {
-      own: vm.max_sessions_override === true,
-      value: Number(vm.max_sessions ?? inherited?.max_sessions ?? 0),
-    },
-    level:
-      vm.schedule_level_mode === 'manual' && Number(vm.schedule_level) >= 1
-        ? Number(vm.schedule_level)
-        : 'auto',
-    quota,
-    hours: {
-      own: !!vm.active_hours,
-      start: vm.active_hours?.start || '08:00',
-      end: vm.active_hours?.end || '22:00',
-      days: vm.active_hours?.days?.length
-        ? [...vm.active_hours.days]
-        : ALL_DAYS,
-      timezone: vm.active_hours?.timezone,
-    },
-  }
-}
-
-function sortedDays(days: number[]): number[] {
-  return [...days].sort((a, b) => a - b)
-}
-
-function sameDays(a: number[], b: number[]): boolean {
-  const x = sortedDays(a)
-  const y = sortedDays(b)
-  return x.length === y.length && x.every((v, i) => v === y[i])
-}
-
-function sameHours(a: Draft['hours'], b: Draft['hours']): boolean {
-  if (a.own !== b.own) return false
-  if (!a.own) return true
-  return a.start === b.start && a.end === b.end && sameDays(a.days, b.days)
-}
-
-type DayPreset = 'all' | 'weekday' | 'weekend' | 'custom'
-
-function dayPreset(days: number[]): DayPreset {
-  if (sameDays(days, ALL_DAYS)) return 'all'
-  if (sameDays(days, [1, 2, 3, 4, 5])) return 'weekday'
-  if (sameDays(days, [0, 6])) return 'weekend'
-  return 'custom'
-}
-
-const DAY_PRESET_DAYS: Record<Exclude<DayPreset, 'custom'>, number[]> = {
-  all: ALL_DAYS,
-  weekday: [1, 2, 3, 4, 5],
-  weekend: [0, 6],
-}
-
-/** 只发生变化的字段；null = 去掉本槽覆盖。 */
-function patchOf(vm: Vm, draft: Draft): VmPatch {
-  const body: VmPatch = {}
-  const before = draftOf(vm)
-  const knob = (
-    key: 'session_slots' | 'max_concurrency' | 'max_rpm' | 'max_sessions',
-    next: Knob<number>,
-    prev: Knob<number>
-  ) => {
-    if (next.own && (!prev.own || next.value !== prev.value)) {
-      body[key] = next.value
-    } else if (!next.own && prev.own) {
-      body[key] = null
-    }
-  }
-  if (!isCodexVm(vm)) knob('session_slots', draft.seats, before.seats)
-  knob('max_concurrency', draft.conc, before.conc)
-  knob('max_rpm', draft.rpm, before.rpm)
-  if (isCodexVm(vm)) knob('max_sessions', draft.sessions, before.sessions)
-  if (draft.level !== before.level) {
-    body.schedule_level = draft.level === 'auto' ? null : draft.level
-  }
-  if (!sameHours(draft.hours, before.hours)) {
-    body.active_hours = draft.hours.own
-      ? {
-          start: draft.hours.start,
-          end: draft.hours.end,
-          ...(draft.hours.timezone ? { timezone: draft.hours.timezone } : {}),
-          ...(sameDays(draft.hours.days, ALL_DAYS)
-            ? {}
-            : { days: sortedDays(draft.hours.days) }),
-        }
-      : null
-  }
-  if (!isCodexVm(vm)) {
-    const next: VmQuotaOverride = {}
-    for (const { key } of QUOTA_FIELDS) {
-      const k = draft.quota[key]
-      if (!k.own) continue
-      ;(next as Record<string, unknown>)[key] = isRatio(key)
-        ? Number(k.value) / 100
-        : k.value
-    }
-    const prev = vm.quota_override || {}
-    const same = QUOTA_FIELDS.every(
-      ({ key }) => (prev[key] ?? null) === (next[key] ?? null)
-    )
-    if (!same) body.quota_override = Object.keys(next).length ? next : null
-  }
-  return body
-}
-
-function overrideCount(vm: Vm): number {
-  const quota = Object.values(vm.quota_override || {}).filter(
-    (v) => v != null
-  ).length
-  return (
-    quota +
-    Number(vm.session_slots_override === true) +
-    Number(vm.concurrency_override === true) +
-    Number(vm.rpm_override === true) +
-    Number(vm.max_sessions_override === true) +
-    Number(!!vm.active_hours)
   )
 }
 
@@ -294,8 +138,8 @@ function Tile({
 }
 
 /**
- * VM 内的「调度」块：席位、并发、RPM、调度等级与配额闸的生效值；
- * 本槽覆盖的项高亮，悬停看全局值，一个弹窗改全部。
+ * VM 内的「调度」块：执行位、并发、RPM、调度优先级与配额闸的生效值；
+ * 当前实例覆盖的项高亮，悬停看全局值，一个弹窗改全部。
  */
 export function VmSchedulingBlock({
   vm,
@@ -320,9 +164,45 @@ export function VmSchedulingBlock({
   const quotaOverride = vm.quota_override || {}
   const level = Number(vm.schedule_level)
   const canEdit = useVmPerms().admin
+  const qc = useQueryClient()
+
+  const warmupMutation = useMutation({
+    mutationFn: (kind: 'start' | 'graduate') =>
+      kind === 'start' ? startVmWarmup(vm.id) : graduateVmWarmup(vm.id),
+    onSuccess: async (_data, kind) => {
+      toast.success(
+        kind === 'start'
+          ? '已进入预热（rpm 坡道已钉）'
+          : '已提前转正（预热段已清除）'
+      )
+      await qc.invalidateQueries()
+    },
+    onError: (error) => toast.error(String((error as Error)?.message || error)),
+  })
 
   return (
     <div className='space-y-2 rounded-md border border-primary/30 bg-primary/5 px-2.5 py-2'>
+      {!codex && vm.warmup ? (
+        <div className='flex items-center justify-between gap-2 rounded-sm bg-sky-100 px-1.5 py-1 dark:bg-sky-400/10'>
+          <span className='min-w-0 text-[11px] text-sky-900 dark:text-sky-300'>
+            {vm.warmup.phase === 'abnormal'
+              ? `预热异常 · 近窗致命错误 ${vm.warmup.last_fatal_at ?? ''}`
+              : vm.warmup.phase === 'paused'
+                ? '预热暂停 · 实例当前不可调度或已停用调度'
+                : `预热中 · ${vm.warmup.accumulated_minutes} 分钟 · 目标 ${vm.warmup.target_rpm} RPM`}
+          </span>
+          {canEdit ? (
+            <button
+              type='button'
+              className='shrink-0 rounded-[3px] bg-sky-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50'
+              disabled={warmupMutation.isPending}
+              onClick={() => warmupMutation.mutate('graduate')}
+            >
+              立即转正
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       <div className='flex items-center justify-between gap-2'>
         <div className='min-w-0'>
           <div className='text-xs font-medium'>调度</div>
@@ -332,8 +212,19 @@ export function VmSchedulingBlock({
               custom ? 'text-primary' : 'text-muted-foreground'
             )}
           >
-            {custom ? `本槽覆盖 ${custom} 项` : '全部跟随全局'}
+            {custom ? `当前实例覆盖 ${custom} 项` : '全部跟随全局'}
           </div>
+          {!codex && canEdit && !vm.warmup ? (
+            <button
+              type='button'
+              className='shrink-0 rounded-[3px] border border-sky-400/60 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-100 disabled:opacity-50 dark:text-sky-300 dark:hover:bg-sky-400/10'
+              disabled={warmupMutation.isPending}
+              onClick={() => warmupMutation.mutate('start')}
+              title='钉住 rpm 坡道进入预热（routing.warmup.target_rpm）'
+            >
+              开始预热
+            </button>
+          ) : null}
         </div>
         {canEdit ? <VmSchedulingEditor vm={vm} /> : null}
       </div>
@@ -341,25 +232,22 @@ export function VmSchedulingBlock({
       {codex ? null : (
         <div className='space-y-1' title={seatTitle(vm)}>
           <div className='flex items-baseline justify-between gap-2 text-xs'>
-            <span className='text-muted-foreground'>席位</span>
+            <span className='text-muted-foreground'>
+              {vm.gemini ? '在途请求' : '执行位'}
+            </span>
             <span className='tabular-nums'>
-              {seatsUsed}/{seatsMax}
-              {vm.seats_grace ? ` · 交接 ${vm.seats_grace}` : ''}
+              {vm.gemini && vm.seats_used == null ? '—' : seatsUsed}/{seatsMax}
               {queued ? (
                 <span className='text-[color:var(--status-warn)]'>
                   {' '}
                   · 排队 {queued}
-                  {vm.conc_waiting ? `（等并发 ${vm.conc_waiting}）` : ''}
                 </span>
               ) : null}
             </span>
           </div>
-          <SeatCells
-            used={seatsUsed}
-            grace={Number(vm.seats_grace) || 0}
-            max={seatsMax}
-            size='sm'
-          />
+          {vm.gemini && vm.seats_used == null ? null : (
+            <SeatCells used={seatsUsed} max={seatsMax} size='sm' />
+          )}
           <SeatSessionList sessions={vm.seat_sessions} />
         </div>
       )}
@@ -371,7 +259,7 @@ export function VmSchedulingBlock({
           own={vm.concurrency_override}
           title={
             vm.concurrency_override
-              ? `本槽钉住；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_concurrency ?? '—'}`
+              ? `当前实例单独指定；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_concurrency ?? '—'}`
               : codex
                 ? '跟随 OpenAI 全局默认'
                 : '跟随分档'
@@ -383,7 +271,7 @@ export function VmSchedulingBlock({
           own={vm.rpm_override}
           title={
             vm.rpm_override
-              ? `本槽钉住；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_rpm || '不限'}`
+              ? `当前实例单独指定；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_rpm || '不限'}`
               : codex
                 ? '跟随 OpenAI 全局默认'
                 : '跟随分档'
@@ -391,15 +279,45 @@ export function VmSchedulingBlock({
         />
         {codex ? null : (
           <Tile
-            label='席位上限'
+            label='执行位上限'
             value={vm.session_slots ?? '—'}
             own={vm.session_slots_override}
             title={
               vm.session_slots_override
-                ? `本槽钉住；全局 ${inherited?.session_slots ?? '—'}`
+                ? `当前实例单独指定；全局 ${inherited?.session_slots ?? '—'}`
                 : '跟随全局'
             }
           />
+        )}
+        {codex ? null : (
+          <Tile
+            label='主会话上限'
+            value={vm.max_primary_sessions ?? seatsMax}
+            own={vm.max_primary_sessions_override}
+            title={
+              vm.max_primary_sessions_override
+                ? `当前实例单独指定；全局 ${inherited?.max_primary_sessions ?? seatsMax}`
+                : '跟随全局；未设置全局时等于执行位上限'
+            }
+          />
+        )}
+        {codex ? null : (
+          <div className='col-span-2'>
+            <Tile
+              label='每会话子代理上限'
+              value={
+                vm.max_subagents_per_session ?? '关闭(子代理各占一个执行位)'
+              }
+              own={vm.max_subagents_per_session_override}
+              title={
+                vm.max_subagents_per_session_override
+                  ? `当前实例单独指定；全局 ${inherited?.max_subagents_per_session ?? '关闭'}`
+                  : vm.max_subagents_per_session == null
+                    ? '跟随全局；全局留空时关闭家族模式'
+                    : `跟随全局；每个主会话最多 ${vm.max_subagents_per_session} 个`
+              }
+            />
+          </div>
         )}
         {codex ? (
           <Tile
@@ -408,23 +326,36 @@ export function VmSchedulingBlock({
             own={vm.max_sessions_override}
             title={
               vm.max_sessions_override
-                ? `本槽钉住；全局 ${inherited?.max_sessions ?? '不限'}`
+                ? `当前实例单独指定；全局 ${inherited?.max_sessions ?? '不限'}`
                 : '跟随 OpenAI 全局默认'
             }
           />
         ) : null}
-        {!codex ? (
-          <Tile
-            label='调度等级'
-            value={
-              Number.isInteger(level)
-                ? `${level} 级 · ${vm.schedule_level_mode === 'manual' ? '手动' : '自动'}`
-                : '—'
-            }
-            own={vm.schedule_level_mode === 'manual'}
-            title='等级高的 VM 先开席位；自动模式按 7D 重置倒计时算'
-          />
-        ) : null}
+        <Tile
+          label='调度优先级'
+          value={
+            Number.isInteger(level) && level >= 1 && level <= 10
+              ? `${level} · ${vm.schedule_level_mode === 'manual' ? '手动' : '自动'}`
+              : '—'
+          }
+          own={vm.schedule_level_mode === 'manual'}
+          title='权重等级 1–10，数值越大越优先；manual 为手动固定，auto 按 7D 重置倒计时计算（1–7）'
+        />
+        <Tile
+          label='同级权重'
+          value={
+            typeof vm.weight === 'number' &&
+            Number.isInteger(vm.weight) &&
+            vm.weight >= SLOT_WEIGHT_MIN &&
+            vm.weight <= SLOT_WEIGHT_MAX
+              ? vm.weight
+              : DEFAULT_SLOT_WEIGHT
+          }
+          own={
+            typeof vm.weight === 'number' && vm.weight !== DEFAULT_SLOT_WEIGHT
+          }
+          title='同优先级内按权重分配（1–100，默认 10）；不跨优先级倒挂'
+        />
         <Tile
           label='工作时段'
           value={
@@ -449,20 +380,57 @@ export function VmSchedulingBlock({
         />
         {codex || !policy
           ? null
-          : QUOTA_FIELDS.map(({ key, label }) => (
-              <Tile
-                key={key}
-                label={label}
-                value={fmtQuota(key, policy[key])}
-                own={quotaOverride[key] != null}
-                title={
-                  quotaOverride[key] != null
-                    ? `全局 ${fmtQuota(key, vm.quota_inherited?.[key])}`
-                    : '跟随全局'
-                }
-              />
-            ))}
+          : QUOTA_FIELDS.map(({ key, label }) => {
+              const dailyInfo =
+                key === 'daily_session_limit' &&
+                vm.daily_sessions &&
+                vm.daily_sessions.source !== 'unsupported'
+                  ? vm.daily_sessions
+                  : null
+              const daily =
+                dailyInfo && (dailyInfo.enabled || dailyInfo.active)
+                  ? dailyInfo
+                  : null
+              const tileValue = daily
+                ? `${daily.used}/${daily.limit > 0 ? daily.limit : '不限'}`
+                : fmtQuota(key, policy[key])
+              const tzHint = daily
+                ? ` · ${daily.timezone}`
+                : dailyInfo
+                  ? ' · 全局闸门未启用'
+                  : ''
+              return (
+                <Tile
+                  key={key}
+                  label={label}
+                  value={tileValue}
+                  own={quotaOverride[key] != null}
+                  title={
+                    quotaOverride[key] != null
+                      ? `全局 ${fmtQuota(key, vm.quota_inherited?.[key])}${tzHint}`
+                      : `跟随全局${tzHint}`
+                  }
+                />
+              )
+            })}
       </div>
+      {Number.isInteger(level) && level >= 1 && level <= 10 ? (
+        <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]'>
+          <div className='flex flex-wrap items-center gap-1.5'>
+            <span className='text-muted-foreground'>权重模式</span>
+            <WeightTierBadge
+              tier={level}
+              mode={vm.schedule_level_mode === 'manual' ? 'manual' : 'auto'}
+            />
+          </div>
+          <NodePoolBadges pools={vm.pools} maxVisible={3} />
+        </div>
+      ) : vm.pools?.length ? (
+        <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]'>
+          <span className='text-muted-foreground'>所属分组池</span>
+          <NodePoolBadges pools={vm.pools} maxVisible={3} />
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -505,7 +473,7 @@ function KnobRow({
           value={own ? 'own' : 'inherit'}
           options={[
             ['inherit', `跟随 · ${inheritedText}`],
-            ['own', '本槽'],
+            ['own', '当前实例'],
           ]}
           onChange={(v) => onOwnChange(v === 'own')}
           disabled={disabled}
@@ -573,6 +541,8 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
     setDraft({
       ...draft,
       seats: { ...draft.seats, own: false },
+      primary: { ...draft.primary, own: false },
+      subagents: { ...draft.subagents, own: false },
       conc: { ...draft.conc, own: false },
       rpm: { ...draft.rpm, own: false },
       sessions: { ...draft.sessions, own: false },
@@ -606,20 +576,20 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
           <DialogHeader>
             <DialogTitle>调度配置 · {vm.name || vm.id}</DialogTitle>
             <DialogDescription>
-              只作用于本槽，热更新不重启。选「跟随」的项随 设置 → 账号池 / 配额
-              变化；选「本槽」后全局保存不会改它。
+              只作用于当前实例，热更新不重启。选「跟随」的项随 设置 → 账号池 /
+              配额 变化；选「当前实例」后全局保存不会改它。
             </DialogDescription>
           </DialogHeader>
 
           <div className='space-y-4'>
             <section className='space-y-2'>
               <h4 className='text-xs font-medium text-muted-foreground'>
-                席位与流量
+                执行位与流量
               </h4>
               {codex ? null : (
                 <KnobRow
-                  label='席位上限'
-                  desc='本 VM 同时能占住的 client session 数。请求进行中占槽，对话结束即释放；粘性 TTL 只记住 VM，不占席位。同 session 的并发请求共用一个席位。'
+                  label='执行位上限'
+                  desc='控制每台 VM 的物理执行位数。已成功对话在空闲窗口内保持粘性占座，新会话优先分配到有空闲执行位的实例，全池满座时按最久未活动（LRU）挤出空闲占座；开启家族模式时，主会话与子代理共同占用本 VM 的执行位。'
                   inheritedText={String(inherited?.session_slots ?? '—')}
                   own={draft.seats.own}
                   onOwnChange={(own) =>
@@ -628,7 +598,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   disabled={pending}
                 >
                   <ChipGroup
-                    label='席位上限'
+                    label='执行位上限'
                     value={draft.seats.value}
                     options={withCurrent(
                       SEAT_CAP_STEPS.map((n): [number, string] => [
@@ -644,8 +614,68 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   />
                   <SeatCells
                     used={Number(vm.seats_used) || 0}
-                    grace={Number(vm.seats_grace) || 0}
                     max={draft.seats.value}
+                  />
+                </KnobRow>
+              )}
+              {codex ? null : (
+                <KnobRow
+                  label='主会话上限'
+                  desc='家族模式下每台 VM 同时占用的根会话（主会话）数。留空全局时默认跟随执行位上限。'
+                  inheritedText={String(
+                    inherited?.max_primary_sessions ?? vm.session_slots ?? '—'
+                  )}
+                  own={draft.primary.own}
+                  onOwnChange={(own) =>
+                    setDraft({ ...draft, primary: { ...draft.primary, own } })
+                  }
+                  disabled={pending}
+                >
+                  <FamilyLimitSelect
+                    label='主会话上限'
+                    min={1}
+                    value={draft.primary.value}
+                    onChange={(value) =>
+                      value != null &&
+                      setDraft({
+                        ...draft,
+                        primary: { own: true, value },
+                      })
+                    }
+                    disabled={pending}
+                  />
+                </KnobRow>
+              )}
+              {codex ? null : (
+                <KnobRow
+                  label='每会话子代理上限'
+                  desc='开启家族模式后限制每个主会话并发的子代理数；0 表示子代理在根 VM 排队直至超时，全局留空时默认关闭家族模式。'
+                  inheritedText={
+                    inherited?.max_subagents_per_session == null
+                      ? '关闭(子代理各占一个执行位)'
+                      : String(inherited.max_subagents_per_session)
+                  }
+                  own={draft.subagents.own}
+                  onOwnChange={(own) =>
+                    setDraft({
+                      ...draft,
+                      subagents: { ...draft.subagents, own },
+                    })
+                  }
+                  disabled={pending}
+                >
+                  <FamilyLimitSelect
+                    label='每会话子代理上限'
+                    min={0}
+                    value={draft.subagents.value}
+                    onChange={(value) =>
+                      value != null &&
+                      setDraft({
+                        ...draft,
+                        subagents: { own: true, value },
+                      })
+                    }
+                    disabled={pending}
                   />
                 </KnobRow>
               )}
@@ -732,39 +762,82 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   disabled={pending}
                 />
               </KnobRow>
-              {!codex ? (
-                <div className='space-y-2 rounded-lg border p-3'>
-                  <div className='space-y-0.5'>
-                    <Label>调度等级</Label>
-                    <p className='text-[11px] leading-4 text-muted-foreground'>
-                      等级高的 VM 先开新席位，同等级才看开席策略。自动 = 按 7D
-                      重置倒计时算（1–7）；手动 1–10。
-                    </p>
-                  </div>
+              <div className='space-y-2 rounded-lg border p-3'>
+                <div className='space-y-0.5'>
+                  <Label>调度优先级</Label>
+                  <p className='text-[11px] leading-4 text-muted-foreground'>
+                    数值越大越优先。自动按 7D 重置倒计时计算（1–7）；手动 1–10。
+                  </p>
+                </div>
+                <ChipGroup
+                  label='调度优先级'
+                  value={draft.level}
+                  options={[
+                    [
+                      'auto',
+                      vm.schedule_level_mode === 'auto' &&
+                      Number.isInteger(Number(vm.schedule_level))
+                        ? `自动（当前 ${vm.schedule_level}）`
+                        : '自动',
+                    ] as ['auto' | number, string],
+                    ...LEVELS.map((level): ['auto' | number, string] => [
+                      level,
+                      String(level),
+                    ]),
+                  ]}
+                  onChange={(level) => setDraft({ ...draft, level })}
+                  disabled={pending}
+                />
+              </div>
+              <KnobRow
+                label='同优先级权重'
+                desc='同一调度优先级内按权重分配流量（1–100，默认 10）；高优先级始终先于低优先级，不受权重倒挂。'
+                inheritedText={`默认 ${DEFAULT_SLOT_WEIGHT}`}
+                own={draft.weight.own}
+                onOwnChange={(own) =>
+                  setDraft({ ...draft, weight: { ...draft.weight, own } })
+                }
+                disabled={pending}
+              >
+                <div className='flex flex-wrap items-center gap-2'>
                   <ChipGroup
-                    label='调度等级'
-                    value={draft.level}
-                    options={[
-                      [
-                        'auto',
-                        vm.schedule_level_mode === 'auto' &&
-                        Number.isInteger(Number(vm.schedule_level))
-                          ? `自动（当前 ${vm.schedule_level}）`
-                          : '自动',
-                      ] as ['auto' | number, string],
-                      ...LEVELS.map((n): ['auto' | number, string] => [
-                        n,
-                        String(n),
-                      ]),
-                    ]}
-                    onChange={(level) => setDraft({ ...draft, level })}
+                    label='同优先级权重常用值'
+                    value={draft.weight.value}
+                    options={withCurrent([...WEIGHT_STEPS], draft.weight.value)}
+                    onChange={(value) =>
+                      setDraft({ ...draft, weight: { own: true, value } })
+                    }
                     disabled={pending}
                   />
+                  <Input
+                    type='number'
+                    min={SLOT_WEIGHT_MIN}
+                    max={SLOT_WEIGHT_MAX}
+                    step={1}
+                    aria-label='同优先级权重'
+                    className='h-8 w-24 font-mono tabular-nums'
+                    value={draft.weight.value}
+                    disabled={pending}
+                    onChange={(event) => {
+                      const raw = Math.round(Number(event.target.value))
+                      if (!Number.isFinite(raw)) return
+                      setDraft({
+                        ...draft,
+                        weight: {
+                          own: true,
+                          value: Math.min(
+                            SLOT_WEIGHT_MAX,
+                            Math.max(SLOT_WEIGHT_MIN, raw)
+                          ),
+                        },
+                      })
+                    }}
+                  />
                 </div>
-              ) : null}
+              </KnobRow>
               <KnobRow
                 label='工作时段'
-                desc='只在此时段内接单，窗口外此号不参与调度（模拟真人作息）。开始晚于结束 = 跨夜班次；时区跟随槽位。'
+                desc='只在此时段内接单，窗口外此号不参与调度（模拟真人作息）。开始晚于结束 = 跨夜班次；时区跟随实例。'
                 inheritedText='全天'
                 own={draft.hours.own}
                 onOwnChange={(own) =>
@@ -870,9 +943,9 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   配额闸
                 </h4>
                 <div className='grid gap-2 sm:grid-cols-2'>
-                  {QUOTA_FIELDS.map(({ key, label, desc }) => {
+                  {QUOTA_FIELDS.map(({ key, kind, label, desc }) => {
                     const k = draft.quota[key]
-                    return (
+                    const row = (
                       <KnobRow
                         key={key}
                         label={label}
@@ -882,7 +955,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                         onOwnChange={(own) => setQuota(key, { own })}
                         disabled={pending}
                       >
-                        {isRatio(key) ? (
+                        {kind === 'ratio' ? (
                           <ChipGroup
                             label={label}
                             value={Number(k.value)}
@@ -896,6 +969,32 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                             onChange={(value) => setQuota(key, { value })}
                             disabled={pending}
                           />
+                        ) : kind === 'int' ? (
+                          <fieldset
+                            disabled={pending}
+                            className='min-w-0 space-y-2 border-0 p-0'
+                          >
+                            <StepperSetting
+                              id={`vm-quota-${key}`}
+                              label='每日上限'
+                              value={Number(k.value)}
+                              min={0}
+                              max={DAILY_SESSION_LIMIT_MAX}
+                              unit='个'
+                              fallback={0}
+                              onChange={(value) => setQuota(key, { value })}
+                            />
+                            <ChipGroup
+                              label={`${label}常用值`}
+                              value={Number(k.value)}
+                              options={withCurrent(
+                                DAILY_SESSION_STEPS,
+                                Number(k.value)
+                              )}
+                              onChange={(value) => setQuota(key, { value })}
+                              disabled={pending}
+                            />
+                          </fieldset>
                         ) : (
                           <ChipGroup
                             label={label}
@@ -911,6 +1010,13 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                           />
                         )}
                       </KnobRow>
+                    )
+                    return kind === 'int' ? (
+                      <div key={key} className='sm:col-span-2'>
+                        {row}
+                      </div>
+                    ) : (
+                      row
                     )
                   })}
                 </div>

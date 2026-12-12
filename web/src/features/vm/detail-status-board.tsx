@@ -22,6 +22,8 @@ import {
   accountUsable,
   poolStatus,
   proxyNamedLabel,
+  isRestrictedSchedule,
+  restrictionBadgeText,
   restrictionCopy,
   restrictionUntilOf,
   scheduleStateLabel,
@@ -33,11 +35,11 @@ import {
   kernelProcessUp,
   wrapHealthLabel,
 } from '@/lib/wrap-health'
-import { SlotIdentity } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
+import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { CodexKernelHealthFields } from '@/features/vm/codex-kernel-health-card'
-import { dataplaneLabel } from '@/features/vm/dataplane-contract'
+import { kernelRouteLabel } from '@/features/vm/dataplane-contract'
 import { CircuitField } from '@/features/vm/detail-circuit-field'
 import {
   Field,
@@ -46,12 +48,15 @@ import {
   ResetAt,
 } from '@/features/vm/detail-section-primitives'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
+import { HealthScopePills } from '@/features/vm/health-status-badges'
 import { KernelFeatTags } from '@/features/vm/kernel-feat-tags'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
 import { OpenaiQuotaPanel } from '@/features/vm/openai-quota-panel'
 import { proxyHealthOf } from '@/features/vm/proxy-health'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
+import { ClaudeQuotaObservations } from '@/features/vm/usage-windows'
 import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
+import { useVmPerms } from '@/features/vm/vm-perms'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
 import { telemetryEnabled } from './telemetry-policy'
 import { telemetryStatusLabel } from './telemetry-status'
@@ -64,7 +69,6 @@ type Props = {
   dash: { data: Dashboard | undefined }
   u5: number
   u7: number
-  tierKey: string
   now: number
   cost: VmCostSummary
   split: WeeklySplitSummary | null
@@ -112,7 +116,7 @@ function slotVerdict(
 ): Verdict {
   const acc = accountStatus(vm)
   const proxyH = proxyHealthOf(vm, proxy)
-  const hop = kernel?.rust_health || kernel?.go_health
+  const hop = kernel?.rust_health
   const notes: string[] = []
   const proxyFailClosed =
     !!vm.has_token && proxyH.score === 0 && proxyH.tone.cls === 'bad'
@@ -168,7 +172,7 @@ function slotVerdict(
 
 function workerLabel(value: unknown) {
   const raw = String(value || '').trim()
-  if (raw === 'go' || raw === 'rust') return 'Rust · cli-hop'
+  if (raw === 'rust') return 'Rust'
   return raw || '—'
 }
 
@@ -176,7 +180,6 @@ function topologyLabel(
   topology: VmKernelSnapshot['process_topology'] | undefined
 ) {
   if (topology?.rust_pid1) return 'kernel PID1'
-  if (topology?.go_worker_pid1) return '旧拓扑'
   return '未知'
 }
 
@@ -186,6 +189,7 @@ function money(value: unknown): number {
 }
 
 export function VmStatusBoard(props: Props) {
+  const perms = useVmPerms()
   const {
     vm,
     kernel,
@@ -194,7 +198,6 @@ export function VmStatusBoard(props: Props) {
     dash,
     u5,
     u7,
-    tierKey,
     now,
     cost,
     split,
@@ -205,7 +208,7 @@ export function VmStatusBoard(props: Props) {
   } = props
   const verdict = slotVerdict(vm, kernel, proxy)
   const proxyH = proxyHealthOf(vm, proxy)
-  const fable = fableCardInfo(vm, tierKey, fableCap(dash.data))
+  const fable = fableCardInfo(vm, fableCap(dash.data))
   const reset5 = acc.reset_5h ?? vm.reset_5h
   const reset7 = acc.reset_7d ?? vm.reset_7d
   const cost5 = money(acc.window_5h_cost ?? vm.window_5h_cost ?? cost.w)
@@ -227,12 +230,19 @@ export function VmStatusBoard(props: Props) {
   const spendFable = formatWindowSpend(fableCost, vm.estimate_fable)
   const telemetry = kernel?.telemetry
   const topology = kernel?.process_topology
-  const rust = wrapHealthLabel(kernel?.rust_health)
+  const route = kernelRouteLabel(
+    vm.resolved_dataplane,
+    vm.resolved_crag_kernel_version
+  )
+  const rust = wrapHealthLabel(
+    kernel?.rust_health,
+    vm.resolved_dataplane === 'crag' ? route : 'cli-hop'
+  )
 
   return (
     <section className='rounded-lg border bg-card'>
       <div className='grid xl:grid-cols-[minmax(0,1.05fr)_minmax(0,1.15fr)_minmax(0,0.95fr)]'>
-        <div className='min-w-0 p-4 xl:pr-5'>
+        <div className='min-w-0 p-3 sm:p-4 xl:pr-5'>
           <div className='flex items-start justify-between gap-3'>
             <div className='min-w-0'>
               <h2 className='text-lg leading-none font-semibold'>现状</h2>
@@ -257,20 +267,34 @@ export function VmStatusBoard(props: Props) {
               }}
               variant='pill'
             />
+            <HealthScopePills
+              vm={vm}
+              canRecover={Boolean(perms.power || perms.admin)}
+              canUnban={Boolean(perms.admin)}
+            />
           </div>
           <div className='mt-4 divide-y'>
             <Field label='邮箱' compact>
-              <SlotIdentity
-                vm={vm}
-                email={
-                  vm.email || (typeof acc.email === 'string' ? acc.email : null)
+              {/* 详情面管理员审阅用：完整邮箱直出，不做脱敏 */}
+              <span
+                className='text-xs break-all'
+                title={
+                  String(vm.email || '').trim() ||
+                  (typeof acc.email === 'string' ? acc.email : '') ||
+                  undefined
                 }
-                compact
-              />
+              >
+                {String(vm.email || '').trim() ||
+                  (typeof acc.email === 'string' ? acc.email : '') ||
+                  '未绑定邮箱'}
+              </span>
             </Field>
             {isCodexVm(vm) ? (
               <Field label='平台' compact>
-                OpenAI / Codex
+                <div className='flex flex-wrap items-center gap-1.5'>
+                  <span>OpenAI / Codex</span>
+                  <RuntimeChip vm={vm} />
+                </div>
               </Field>
             ) : (
               <>
@@ -291,7 +315,14 @@ export function VmStatusBoard(props: Props) {
               </>
             )}
             <Field label='调度状态' compact>
-              {scheduleStateLabel(vm)}
+              <span className='inline-flex flex-wrap items-center gap-1.5'>
+                <span>{scheduleStateLabel(vm)}</span>
+                {isRestrictedSchedule(vm) ? (
+                  <span className='rounded bg-[color:var(--status-caution-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[color:var(--status-caution)]'>
+                    受限 · {restrictionBadgeText(vm) || '受限'}
+                  </span>
+                ) : null}
+              </span>
             </Field>
             <Field label='限制至' compact>
               {restrictionUntilOf(vm) ? (
@@ -307,7 +338,7 @@ export function VmStatusBoard(props: Props) {
           </div>
         </div>
 
-        <div className='min-w-0 border-t p-4 xl:border-t-0 xl:border-l xl:px-5'>
+        <div className='min-w-0 border-t p-3 sm:p-4 xl:border-t-0 xl:border-l xl:px-5'>
           <h3 className='text-sm font-medium'>额度</h3>
           <div className='mt-3 grid gap-3'>
             {isCodexVm(vm) ? (
@@ -372,30 +403,45 @@ export function VmStatusBoard(props: Props) {
                   </div>
                 )}
                 {split ? (
-                  <div className='grid grid-cols-2 gap-3'>
+                  <div className='grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2'>
                     <Meter
-                      label='普通半仓'
+                      label='常规周额度'
                       value={Math.min(100, split.regularFill)}
                       hint={`周限 ${(split.regularUsed * 100).toFixed(1)}%`}
                     />
                     <Meter
-                      label='Fable 半仓'
+                      label='Fable 周额度'
                       value={Math.min(100, split.fableFill)}
                       hint={`周限 ${(split.fableUsed * 100).toFixed(1)}%`}
                     />
                   </div>
                 ) : null}
-                <ClaudeResetActions vm={vm} now={now} />
+                <ClaudeQuotaObservations vm={vm} now={now} />
+                <ActiveUsageAction vm={vm} />
+                <ClaudeResetActions
+                  vm={vm}
+                  now={now}
+                  usage={{
+                    fiveHour: u5,
+                    sevenDay: u7,
+                    fable: fable.usedPct,
+                    sevenDayGate: vm.quota_policy
+                      ? vm.quota_policy.limit_7d * 100
+                      : null,
+                  }}
+                />
               </>
             )}
           </div>
         </div>
 
-        <div className='min-w-0 border-t p-4 xl:border-t-0 xl:border-l xl:pl-5'>
+        <div className='min-w-0 border-t p-3 sm:p-4 xl:border-t-0 xl:border-l xl:pl-5'>
           <h3 className='text-sm font-medium'>运行</h3>
-          <div className='mt-3 grid grid-cols-2 gap-3'>
-            <div>
-              <div className='text-xs text-muted-foreground'>今日</div>
+          <div className='mt-3 grid min-w-0 grid-cols-2 gap-3'>
+            <div className='min-w-0'>
+              <div className='text-xs text-muted-foreground'>
+                今日 · 北京时间
+              </div>
               <div className='mt-0.5 text-lg font-semibold tabular-nums'>
                 {fmtUsd(
                   Number(acc.today_cost ?? vm.today_cost ?? cost.today),
@@ -406,7 +452,7 @@ export function VmStatusBoard(props: Props) {
                 {fmtNum(today.requests)} req
               </div>
             </div>
-            <div>
+            <div className='min-w-0'>
               <div className='text-xs text-muted-foreground'>5h 窗口</div>
               <div className='mt-0.5 text-lg font-semibold tabular-nums'>
                 {fmtUsd(cost.w, 2)}
@@ -428,6 +474,47 @@ export function VmStatusBoard(props: Props) {
             </div>
             {isCodexVm(vm) ? null : (
               <>
+                {vm.daily_sessions &&
+                vm.daily_sessions.source !== 'unsupported' ? (
+                  <Field label='今日新会话' compact>
+                    <div className='space-y-0.5 tabular-nums'>
+                      <div
+                        className={
+                          vm.daily_sessions.blocked
+                            ? 'font-medium text-[color:var(--status-caution)]'
+                            : undefined
+                        }
+                      >
+                        {vm.daily_sessions.used} /{' '}
+                        {vm.daily_sessions.limit > 0
+                          ? vm.daily_sessions.limit
+                          : '不限'}
+                        {vm.daily_sessions.pending > 0
+                          ? `（在途 ${vm.daily_sessions.pending}）`
+                          : ''}
+                      </div>
+                      <div className='text-[11px] text-muted-foreground'>
+                        {vm.daily_sessions.timezone}
+                        {vm.daily_sessions.active ||
+                        vm.daily_sessions.blocked ? (
+                          <>
+                            {' · '}
+                            <ResetAt
+                              value={
+                                vm.daily_sessions.reset_at_ms ||
+                                vm.daily_sessions.reset_at
+                              }
+                              now={now}
+                            />
+                            {' 重置'}
+                          </>
+                        ) : !vm.daily_sessions.enabled ? (
+                          ' · 已关闭'
+                        ) : null}
+                      </div>
+                    </div>
+                  </Field>
+                ) : null}
                 <Field label='5h 重置' compact>
                   <ResetAt value={reset5} now={now} />
                 </Field>
@@ -440,15 +527,20 @@ export function VmStatusBoard(props: Props) {
               <CodexKernelHealthFields health={kernel?.codex_health} />
             ) : (
               <>
-                <Field label='cli-hop' compact>
+                <Field
+                  label={vm.resolved_dataplane === 'crag' ? route : 'cli-hop'}
+                  compact
+                >
                   {rust}
                 </Field>
                 <Field label='内核' compact>
-                  {isCodexVm(vm) ? '—' : dataplaneLabel(vm.resolved_dataplane)}
+                  {kernelRouteLabel(
+                    vm.resolved_dataplane,
+                    vm.resolved_crag_kernel_version
+                  )}
                 </Field>
                 <Field label='拓扑' compact>
                   {topologyLabel(topology)}
-                  {topology?.go_telemetry ? ' · Go telemetry' : ''}
                 </Field>
                 <Field label='遥测' compact>
                   {telemetryStatusLabel(

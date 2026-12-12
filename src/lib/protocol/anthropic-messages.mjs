@@ -7,15 +7,30 @@ import {
   canonicalizeClaudeMessagesShape,
   copyOfficialAnthropicFields,
   normalizeAnthropicMessages,
+  stripEmptyEffort,
   stripIllegalBodyContentFields,
 } from './sanitize.mjs'
+import { isEmptyEffortValue } from './log-fields.mjs'
 import { sanitizeAnthropicTools } from './web-search.mjs'
 import { defaultMaxTokensForModel } from './model-policy.mjs'
 
-export function officialMessagesBody(body = {}, { stream = undefined, preserveContentShape = false } = {}) {
-  const out = copyOfficialAnthropicFields(body)
+export function officialMessagesBody(
+  body = {},
+  { stream = undefined, preserveContentShape = false, preserveConsecutiveUser = false } = {},
+) {
+  let out = copyOfficialAnthropicFields(body)
   applyStructuredOutput(out, body)
-  normalizeAnthropicMessages(out)
+  out = stripEmptyEffort(out)
+  if (typeof out.effort === 'string' && !isEmptyEffortValue(out.effort)) {
+    if (isEmptyEffortValue(out.output_config?.effort)) {
+      out.output_config = {
+        ...(out.output_config && typeof out.output_config === 'object' ? out.output_config : {}),
+        effort: out.effort,
+      }
+    }
+  }
+  delete out.effort
+  normalizeAnthropicMessages(out, { preserveConsecutiveUser })
   stripIllegalBodyContentFields(out)
   if (Array.isArray(out.tools)) out.tools = sanitizeAnthropicTools(out.tools)
   if (stream !== undefined) out.stream = !!stream

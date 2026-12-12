@@ -12,7 +12,7 @@ import { LeaderboardCard } from './leaderboard-card'
 import { LeaderboardSection } from './leaderboard-section'
 import { LiveSessionsPanel } from './live-sessions-panel'
 import { BentoMetricCard } from './metric-card'
-import { usageOverviewQueryOptions } from './queries'
+import { LEADERBOARD_DEFAULT_LIMIT, usageOverviewQueryOptions } from './queries'
 import { StatisticsChartCard } from './statistics-chart-card'
 import { browserTimeZone, percentChange } from './stats-format'
 import { TenantUsage } from './tenant-usage'
@@ -22,7 +22,7 @@ const USER_DIMENSIONS: StatsDimension[] = ['vm', 'key', 'model']
 
 const ADMIN_CARDS: { scope: LeaderboardScope; title: string }[] = [
   { scope: 'user', title: '用户排行' },
-  { scope: 'vm', title: '供应商排行' },
+  { scope: 'vm', title: '虚拟机排行' },
   { scope: 'model', title: '模型排行' },
 ]
 const USER_CARDS: { scope: LeaderboardScope; title: string }[] = [
@@ -52,9 +52,11 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
   const dimensions = isUser ? USER_DIMENSIONS : ADMIN_DIMENSIONS
   const cards = isUser ? USER_CARDS : ADMIN_CARDS
   const boardScopes = cards.map((card) => card.scope)
+  const sectionLimit = isUser ? 100 : LEADERBOARD_DEFAULT_LIMIT
   const [boardScope, setBoardScope] = useState<LeaderboardScope>(boardScopes[0])
   const boardRef = useRef<HTMLDivElement>(null)
-  const overview = useQuery(usageOverviewQueryOptions(tz)).data
+  const overviewQuery = useQuery(usageOverviewQueryOptions(tz))
+  const overview = overviewQuery.data
 
   const openBoard = (scope: LeaderboardScope) => {
     setBoardScope(scope)
@@ -73,18 +75,20 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
       <BentoGrid>
         <BentoMetricCard
           title='活跃 Session'
-          value={overview?.activeSessions ?? 0}
+          value={overview ? overview.activeSessions : null}
           formatter={(v) => Math.round(v).toLocaleString()}
           icon={Activity}
           accentColor='emerald'
           className='min-h-[120px]'
-          comparisons={[
-            { value: overview?.rpm ?? 0, label: 'RPM', isPercentage: false },
-          ]}
+          comparisons={
+            overview?.rpm == null
+              ? undefined
+              : [{ value: overview.rpm, label: 'RPM', isPercentage: false }]
+          }
         />
         <BentoMetricCard
           title='今日请求'
-          value={overview?.todayRequests ?? 0}
+          value={overview ? overview.todayRequests : null}
           formatter={(v) => Math.round(v).toLocaleString()}
           icon={TrendingUp}
           accentColor='blue'
@@ -94,8 +98,8 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
           )}
         />
         <BentoMetricCard
-          title='今日消费'
-          value={overview?.todayCost ?? 0}
+          title='今日消费 · 官方价'
+          value={overview ? overview.todayCost : null}
           formatter={(v) => formatCurrency(v)}
           icon={DollarSign}
           accentColor='amber'
@@ -106,15 +110,14 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
         />
         <BentoMetricCard
           title='平均响应时间'
-          value={overview?.todayAvgDurationMs ?? 0}
+          value={overview?.todayAvgDurationMs ?? null}
           formatter={(v) => formatDuration(Math.round(v))}
           icon={Clock}
           accentColor='purple'
           className='min-h-[120px]'
-          // 响应时间变短是好事：取反让下降显示为绿色上箭头（与 hub 一致）。
-          comparisons={vsYesterday(
-            durationChange == null ? null : -durationChange
-          )}
+          // 响应时间变短是好事：保留下降箭头，只把颜色反过来。
+          comparisons={vsYesterday(durationChange)}
+          invertSentiment
         />
       </BentoGrid>
 
@@ -133,6 +136,7 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
             title={card.title}
             scope={card.scope}
             tz={tz}
+            queryLimit={index === 0 ? sectionLimit : undefined}
             accentColor={CARD_ACCENTS[index]}
             onViewAll={() => openBoard(card.scope)}
           />
@@ -147,7 +151,7 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
           scope={boardScope}
           onScopeChange={setBoardScope}
           scopeLabels={isUser ? TENANT_SCOPE_LABELS : undefined}
-          entryLimit={isUser ? 100 : undefined}
+          entryLimit={sectionLimit}
         />
       </div>
     </div>

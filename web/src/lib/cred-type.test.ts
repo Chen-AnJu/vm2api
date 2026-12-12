@@ -4,38 +4,63 @@ import {
   credEndpointOf,
   defaultImportKind,
   defaultImportMethod,
+  IMPORT_KINDS,
   importMethodsFor,
   importSurfaceFor,
   importTypeFor,
   oauthFlavorFor,
   resolveImportMethod,
+  setupTokenAuthLinkHint,
 } from '@/lib/cred-type'
 
-describe('setup-token import defaults', () => {
-  it('defaults the panel to Setup Token + Cookie', () => {
-    expect(defaultImportKind()).toBe('setup-token')
-    expect(defaultImportMethod('setup-token')).toBe('session')
+describe('credential import defaults', () => {
+  it('shows OAuth first and defaults to native Claude Code', () => {
+    expect(IMPORT_KINDS.map(({ id }) => id)).toEqual([
+      'oauth',
+      'setup-token',
+      'apikey',
+    ])
+    expect(defaultImportKind()).toBe('oauth')
+    expect(defaultImportMethod('oauth')).toBe('cc')
+  })
+
+  it('defaults Setup Token to auth-link while keeping Cookie available', () => {
+    expect(defaultImportMethod('setup-token')).toBe('link')
     expect(importTypeFor('setup-token')).toBe('setup-token')
     expect(oauthFlavorFor('setup-token', 'link')).toBe('setup_token')
   })
 
-  it('offers Cookie and auth-link for setup-token, not Claude Code', () => {
-    expect(importMethodsFor('setup-token').map((m) => m.id)).toEqual([
-      'link',
-      'session',
+  it('offers auth-link and Cookie / Token for setup-token, not Claude Code', () => {
+    expect(importMethodsFor('setup-token')).toEqual([
+      { id: 'link', label: '授权链接' },
+      { id: 'session', label: 'Cookie / Token' },
     ])
-    expect(resolveImportMethod('setup-token', 'cc')).toBe('session')
+    expect(resolveImportMethod('setup-token', 'cc')).toBe('link')
     expect(resolveImportMethod('setup-token', 'link')).toBe('link')
+    expect(resolveImportMethod('setup-token', 'session')).toBe('session')
   })
 
-  it('keeps OAuth Cookie / link / Claude Code as a secondary kind', () => {
-    expect(importMethodsFor('oauth').map((m) => m.id)).toEqual([
-      'cc',
-      'link',
-      'session',
+  it('keeps authorization link and Cookie / Token as OAuth alternatives', () => {
+    expect(importMethodsFor('oauth')).toEqual([
+      { id: 'cc', label: 'Claude Code 授权' },
+      { id: 'link', label: '授权链接' },
+      { id: 'session', label: 'Cookie / Token' },
     ])
     expect(importTypeFor('oauth')).toBe('')
     expect(oauthFlavorFor('oauth', 'cc')).toBe('claude_code')
+  })
+
+  it('explains 8-hour OAuth validity and Cookie / Token sk-ant-oat01 path in Setup Token auth-link hints (#3129)', () => {
+    const beforeGen = setupTokenAuthLinkHint(null, false)
+    expect(beforeGen).toContain('8 小时可自动刷新的 OAuth 票据（非 1 年期）')
+    expect(beforeGen).toContain('同一槽出口')
+    expect(beforeGen).toContain('「Cookie / Token」页签直接粘贴 sk-ant-oat01-…')
+
+    const afterGen = setupTokenAuthLinkHint('US-ISP #1', true)
+    expect(afterGen).toContain('8 小时可自动刷新的 OAuth 票据（非 1 年期）')
+    expect(afterGen).toContain('US-ISP #1')
+    expect(afterGen).toContain('不跑官方初装')
+    expect(afterGen).toContain('「Cookie / Token」页签直接粘贴 sk-ant-oat01-…')
   })
 
   it('routes OpenAI slots to Codex import, not Setup Token / Console', () => {

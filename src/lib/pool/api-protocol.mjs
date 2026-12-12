@@ -1,12 +1,36 @@
 import { OFFICIAL_CLAUDE_CLI_UA } from '../identity/vm-identity.mjs'
 import { stripIllegalCacheControlFields } from '../protocol/cache-ttl.mjs'
 import { officialMessagesBody } from '../protocol/anthropic-messages.mjs'
+import {
+  alignSamplingWithThinking,
+  rectifyAnthropicToolReferences,
+  restoreToolNames,
+  restoreToolNamesInSSELine,
+} from '../protocol/anthropic-policy.mjs'
+import { normalizeThinkingForModel, stripUnsupportedEffort } from '../protocol/thinking.mjs'
 import { prepareClassifierBody } from '../protocol/request-purpose.mjs'
 import { consumeClaudeSSEData } from '../protocol/convert.mjs'
 import { isCompleteAssistantMessage, mapUpstreamError } from '../core/errors.mjs'
 import { isContentPolicyErrorCode } from '../core/refusal-guard.mjs'
 import { forwardApi, readApiJson } from '../transport/api-kernel-client.mjs'
-import { messagesUrl, normalizeProtocol, resolvePreset, responsesUrl, upstreamAuthHeaders } from './api-presets.mjs'
+import {
+  geminiGenerateUrl,
+  messagesUrl,
+  normalizeProtocol,
+  resolvePreset,
+  responsesUrl,
+  upstreamAuthHeaders,
+} from './api-presets.mjs'
+import {
+  buildGeminiRequest,
+  createGeminiCollector,
+  createGeminiEventDecoder,
+  createGeminiProtocolStreamEncoder,
+  createSseFrameSplitter,
+  formatGeminiProtocolStreamError,
+  parseInboundToGemini,
+  renderGeminiProtocolResponse,
+} from '../protocol/gemini-convert.mjs'
 import { claudeToOpenAIResponsesRequest } from './api-openai.mjs'
 import {
   assembleCodexBodyFromSse,
@@ -21,17 +45,47 @@ import {
 import { usageFromSseLine } from '../protocol/handle-codex.mjs'
 import { BETA_CONTEXT_1M } from '../protocol/claude-code-betas.mjs'
 import { shouldPassContext1mByPolicy } from '../protocol/model-policy.mjs'
+import { resolveGeminiDefaultEffort } from '../protocol/gemini-model-policy.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
+import {
+  firstNonEmptyEffort,
+  isEmptyEffortValue,
+  resolveActualGeminiReasoningEffort,
+  resolveGeminiReasoningEffort,
+  reasoningEffortOf,
+} from '../protocol/log-fields.mjs'
 import { mergeUsage } from '../protocol/openai-usage.mjs'
 import { ensureRedaction, maskJson, restoreSseLine } from '../redaction/runtime.mjs'
+import { keyTierPolicyFromRecord } from '../admin/key-scope.mjs'
+import { ownerScopeFromRequest } from '../admin/resource-owner.mjs'
+import { createPersonaResponseSseMasker } from '../identity/crs-persona-usage.mjs'
 
 export function resolveInferenceBackend(req) {
   if (req?.apiKeyKind !== 'managed') return 'oauth'
-  return String(req.apiKeyRecord?.category || '')
+  const category = String(req.apiKeyRecord?.category || '')
     .trim()
-    .toLowerCase() === 'api'
-    ? 'api'
-    : 'oauth'
+    .toLowerCase()
+  if (category === 'api') return 'api'
+  if (category === 'all') return 'all'
+  return 'oauth'
+}
+
+export function apiScheduleScope(req, groupType, usersRepo = null) {
+  const policy = keyTierPolicyFromRecord(req?.apiKeyRecord)
+  const ownerScope = ownerScopeFromRequest(req, usersRepo)
+  const endpointId = policy.api_endpoint_id || null
+  const allowedEndpointIds =
+    policy.permission_tier === 'resource'
+      ? policy.allowed_endpoints
+      : policy.allowed_endpoints.length > 0
+        ? policy.allowed_endpoints
+        : null
+  return {
+    endpointId,
+    groupType: endpointId ? 'all' : groupType,
+    ownerScope,
+    allowedEndpointIds,
+  }
 }
 
 export { messagesUrl, responsesUrl } from './api-presets.mjs'
@@ -115,15 +169,23 @@ function joinHeaderMap(headers = {}) {
  * know yet.  Headers the operator configured on the endpoint win; anthropic-beta
  * is the union of endpoint and caller tokens so neither opt-in is dropped.
  */
-function forwardAnthropicProtocolHeaders(headers = {}, protocol = '', protocolKind = '', { passthrough = false } = {}) {
+export function forwardAnthropicProtocolHeaders(
+  headers = {},
+  protocol = '',
+  protocolKind = '',
+  { passthrough = false, officialTraffic = false } = {},
+) {
   if (protocol !== 'anthropic.messages' || protocolKind !== 'anthropic') return {}
+  if (!officialTraffic && !passthrough) return {}
   const out = {}
   for (const [rawName, rawValue] of Object.entries(headers || {})) {
     const name = String(rawName || '').toLowerCase()
     if (name === 'user-agent' && !passthrough) continue
+    if (name.startsWith('x-claude-1p-') && !officialTraffic) continue
     if (
       !name.startsWith('anthropic-') &&
       !name.startsWith('x-claude-code-') &&
+      !name.startsWith('x-claude-1p-') &&
       !name.startsWith('x-stainless-') &&
       name !== 'x-app' &&
       name !== 'x-client-request-id' &&
@@ -184,6 +246,23 @@ async function readLines(stream, onLine) {
     }
   }
   if (buf) await onLine(buf, receivedAt)
+}
+
+const ABORT_READ_CODES = new Set(['ECONNRESET', 'ABORT_ERR', 'ERR_STREAM_PREMATURE_CLOSE'])
+
+function isAbortReadError(signal, error) {
+  return Boolean(signal?.aborted && (error?.name === 'AbortError' || ABORT_READ_CODES.has(error?.code)))
+}
+
+// A downstream close aborts the request signal and destroys the upstream response. That read failure
+// is a cancellation, not an upstream error: stop reading and let the caller report what was observed
+// (a complete stream stays verified; an incomplete one stays incomplete).
+async function readLinesUntilAbort(signal, stream, onLine) {
+  try {
+    await readLines(stream, onLine)
+  } catch (error) {
+    if (!isAbortReadError(signal, error)) throw error
+  }
 }
 
 function openAIResponsesSseEvent(line) {
@@ -256,12 +335,41 @@ function openAIResponsesFailure(event) {
   }
 }
 
+function buildUpstreamError(err, fallbackMessage = '') {
+  if (!err || typeof err !== 'object') {
+    return fallbackMessage ? { code: null, type: null, message: String(fallbackMessage) } : null
+  }
+  const src = err.error && typeof err.error === 'object' ? err.error : err
+  const code = src.code != null && String(src.code).trim() ? String(src.code).trim() : null
+  const type = src.type != null && String(src.type).trim() ? String(src.type).trim() : null
+  const message = String(src.message || fallbackMessage || '')
+  return { code, type, message }
+}
+
+function applyApiKeyCooldown({ store, scheduler, picked, retryAfter = 30 } = {}) {
+  if (!picked?.key?.id || picked?.endpoint?.disable_cooling) return
+  if (typeof store?.setKeyCooldown !== 'function') return
+  const retry = Number(retryAfter)
+  const delaySec = Number.isFinite(retry) && retry > 0 ? retry : 30
+  const until = new Date(Date.now() + delaySec * 1000).toISOString()
+  try {
+    store.setKeyCooldown(picked.key.id, until)
+  } catch {}
+  if (typeof scheduler?.reload === 'function' && typeof store?.listRaw === 'function') {
+    scheduler.reload(store.listRaw())
+  }
+  scheduler?.notifyEndpointHealth?.(picked.endpoint.id)
+}
+
 function mappedOpenAIResponsesFailure(resultBase, event, committed, extras = {}) {
   const declared = Number(event?.error?.status || event?.status)
-  const mapped = mapUpstreamError(declared >= 400 && declared < 600 ? declared : 500, event)
+  const rawTypeOrCode = String(event?.error?.code || event?.error?.type || '').toLowerCase()
+  const fallbackStatus = rawTypeOrCode === 'rate_limit_exceeded' || rawTypeOrCode === 'rate_limit_error' ? 429 : 500
+  const mapped = mapUpstreamError(declared >= 400 && declared < 600 ? declared : fallbackStatus, event)
   return {
     ...resultBase,
     ...mapped,
+    upstreamError: buildUpstreamError(event),
     ok: false,
     terminalState: committed ? 'incomplete' : 'rejected',
     committed,
@@ -284,24 +392,29 @@ export async function runApiInference({
   signal,
   timeoutMs,
   personaHideTokens,
+  personaResponseMask = null,
   cacheTtl,
   converters,
+  onPublicLine = null,
   requestContext = null,
   passthrough = false,
+  officialTraffic = false,
+  toolNames = {},
   routing = null,
   redactionPrincipal = '',
   redactionSession = '',
 } = {}) {
-  const canonical = officialMessagesBody(convertedBody)
-  const model = canonical.model
-  const picked = selected || scheduler.pick(model)
-  if (!picked.ok) {
+  const requestedModel = convertedBody?.model || inbound?.model || ''
+  const picked = selected
+  if (!picked || !picked.ok) {
+    const code = picked?.code || 'scheduler_unavailable'
+    const message = picked?.message || 'Rust scheduler selection is required for API inference'
     return {
       ok: false,
-      status: picked.code === 'model_not_found' ? 404 : 503,
+      status: code === 'model_not_found' ? 404 : 503,
       via: 'api-kernel',
-      body: { type: 'error', error: { type: 'api_error', code: picked.code, message: picked.message } },
-      terminalState: 'exhausted',
+      body: { type: 'error', error: { type: 'api_error', code, message } },
+      terminalState: picked?.code ? 'exhausted' : 'scheduler_unavailable',
     }
   }
 
@@ -309,6 +422,45 @@ export async function runApiInference({
   const protocolKind = normalizeProtocol(picked.endpoint.protocol || preset.protocol, preset.kind)
   const extraHeaders = joinHeaderMap(picked.endpoint.headers)
   const isOpenAI = protocolKind === 'openai'
+  const isGemini = protocolKind === 'gemini'
+  if (isGemini) {
+    if (requestContext) {
+      return {
+        ok: false,
+        status: 400,
+        terminalState: 'rejected',
+        body: {
+          type: 'error',
+          error: {
+            type: 'invalid_request_error',
+            code: 'classifier_model_incompatible',
+            message: 'Classifier requests require the selected Anthropic model without endpoint model substitution.',
+          },
+        },
+      }
+    }
+    return await runGeminiApiInference({
+      req,
+      res,
+      cfg,
+      scheduler,
+      picked,
+      store,
+      preset,
+      extraHeaders,
+      protocol,
+      inbound,
+      clientStream,
+      deliveryMode,
+      signal,
+      timeoutMs,
+      converters,
+      routing,
+      redactionPrincipal,
+      redactionSession,
+    })
+  }
+  const canonical = officialMessagesBody(convertedBody)
   if (requestContext && (isOpenAI || picked.upstream_model !== canonical.model)) {
     return {
       ok: false,
@@ -324,33 +476,57 @@ export async function runApiInference({
       },
     }
   }
-  const body = isOpenAI
+  const openAIBaseBody = isOpenAI
+    ? protocol === 'openai.responses'
+      ? inbound
+      : protocol === 'openai.chat'
+        ? chatToCodexResponses(inbound)
+        : claudeToOpenAIResponsesRequest(canonical)
+    : null
+  let body = isOpenAI
     ? {
-        ...(protocol === 'openai.responses'
-          ? inbound
-          : protocol === 'openai.chat'
-            ? chatToCodexResponses(inbound)
-            : claudeToOpenAIResponsesRequest(canonical)),
+        ...openAIBaseBody,
         model: picked.upstream_model,
         stream: true,
         store: false,
       }
     : { ...stripIllegalCacheControlFields(canonical), model: picked.upstream_model, stream: true }
-  if (isOpenAI && protocol === 'openai.chat') {
-    for (const name of ['temperature', 'top_p', 'parallel_tool_calls']) {
-      if (inbound?.[name] != null) body[name] = inbound[name]
+  if (isOpenAI) {
+    if (protocol === 'openai.chat') {
+      for (const name of ['temperature', 'top_p', 'parallel_tool_calls']) {
+        if (inbound?.[name] != null) body[name] = inbound[name]
+      }
     }
-    if (body.reasoning_effort != null) {
-      body.reasoning = { ...body.reasoning, effort: body.reasoning?.effort ?? body.reasoning_effort }
-      delete body.reasoning_effort
+    const effort = firstNonEmptyEffort(body.reasoning?.effort, body.reasoning_effort)
+    delete body.reasoning_effort
+    if (effort !== undefined) {
+      body.reasoning = { ...(body.reasoning && typeof body.reasoning === 'object' ? body.reasoning : {}), effort }
+    } else if (
+      body.reasoning &&
+      typeof body.reasoning === 'object' &&
+      Object.prototype.hasOwnProperty.call(body.reasoning, 'effort') &&
+      isEmptyEffortValue(body.reasoning.effort)
+    ) {
+      const nextReasoning = { ...body.reasoning }
+      delete nextReasoning.effort
+      if (Object.keys(nextReasoning).length) body.reasoning = nextReasoning
+      else delete body.reasoning
     }
+  } else if (!requestContext && !passthrough) {
+    body = stripUnsupportedEffort(body)
+    normalizeThinkingForModel(body)
+    body = alignSamplingWithThinking(body)
   }
   if (requestContext) Object.assign(body, prepareClassifierBody(body))
   const redactionState = await ensureRedaction(routing || {}, { projectRoot: cfg?.paths?.project })
-  const redaction = redactionState.enabled ? { principal: redactionPrincipal, session: redactionSession } : null
+  const redaction = redactionState.enabled
+    ? { principal: redactionPrincipal, session: redactionSession, maxBodyBytes: redactionState.maxBodyBytes }
+    : null
   if (redaction) body = await maskJson(body, redaction)
+  if (protocolKind === 'anthropic') body = rectifyAnthropicToolReferences(body)
   const callerProtocolHeaders = forwardAnthropicProtocolHeaders(req?.headers, protocol, protocolKind, {
     passthrough,
+    officialTraffic,
   })
   const authHeaders = upstreamAuthHeaders(protocolKind, picked.key.api_key, {
     ...extraHeaders,
@@ -405,24 +581,28 @@ export async function runApiInference({
   }
 
   const status = Number(upstream.statusCode) || 502
-  if (status === 429 && !picked.endpoint.disable_cooling) {
-    const retry = Number(upstream.headers['retry-after'] || 30)
-    const until = new Date(Date.now() + Math.max(1, retry) * 1000).toISOString()
-    try {
-      store.setKeyCooldown(picked.key.id, until)
-    } catch {}
-    scheduler.reload(store.listRaw())
+  if (status === 429) {
+    applyApiKeyCooldown({
+      store,
+      scheduler,
+      picked,
+      retryAfter: upstream.headers?.['retry-after'],
+    })
   }
 
   const resultBase = {
     ok: status >= 200 && status < 300,
     status,
+    upstreamStatus: status,
     via: 'api-kernel',
     vmId: null,
     accountId: picked.key.id,
     endpointId: picked.endpoint.id,
     model: picked.upstream_model,
     headers: { ...upstream.headers },
+    outboundBody: body,
+    outboundBodySource: 'openai_api',
+    actualReasoningEffort: reasoningEffortOf(body) || (body?.thinking?.type === 'disabled' ? 'none' : null),
   }
 
   if (status >= 400) {
@@ -443,6 +623,7 @@ export async function runApiInference({
           message: String(message).slice(0, 300),
         },
       },
+      upstreamError: { code: upstreamCode || null, type: payload?.error?.type || null, message: String(message) },
       terminalState: 'rejected',
     }
   }
@@ -450,7 +631,11 @@ export async function runApiInference({
   if (isOpenAI) {
     return await runOpenAIResponsesUpstream({
       upstream,
+      signal,
       resultBase,
+      picked,
+      store,
+      scheduler,
       protocol,
       inbound,
       clientStream,
@@ -465,13 +650,17 @@ export async function runApiInference({
   const classifierSseState = { dataBuf: '' }
   let classifierError = null
   let classifierStopped = false
+  let streamError = null
+  let streamStopReason = null
   let streamedUsage = null
   const readUpstreamLines = async (onLine) => {
     try {
-      await readLines(upstream, async (line, receivedAt) => {
+      await readLinesUntilAbort(signal, upstream, async (line, receivedAt) => {
         const event = consumeClaudeSSEData(line, classifierSseState)
         timing.observe(event, receivedAt)
         streamedUsage = mergeUsage(streamedUsage, event?.message?.usage || event?.usage)
+        if (event?.type === 'error') streamError = event
+        if (event?.type === 'message_delta') streamStopReason = event.delta?.stop_reason || streamStopReason
         if (requestContext) {
           // The same decoded event drives classifier validation and performance timing.
           if (event?.type === 'error')
@@ -514,6 +703,7 @@ export async function runApiInference({
       ok: false,
       status,
       body,
+      upstreamError: buildUpstreamError(body),
       headers: {
         ...resultBase.headers,
         ...(body.error?.retry_after ? { 'retry-after': String(body.error.retry_after) } : {}),
@@ -522,6 +712,8 @@ export async function runApiInference({
     }
   }
 
+  const hasToolNames = Boolean(toolNames && Object.keys(toolNames).length > 0)
+
   if (!clientStream) {
     const assembler = converters.createClaudeMessageAssembler()
     let committed = false
@@ -529,6 +721,7 @@ export async function runApiInference({
     let terminalError = null
     await readUpstreamLines(async (line) => {
       if (redaction) line = await restoreSseLine(line, redaction)
+      if (hasToolNames) line = restoreToolNamesInSSELine(line, toolNames)
       applyMaybeUsageHide(line, personaHideTokens, cacheTtl, converters)
       converters.applyClaudeSSELineToMessage(line, assembler)
       const raw = String(line || '')
@@ -555,13 +748,15 @@ export async function runApiInference({
         ok: false,
         status,
         body: terminalError,
+        upstreamError: buildUpstreamError(terminalError),
         usage: assembler.message?.usage || null,
         terminalState: 'rejected',
         committed,
         sawMessageStop,
       }
     }
-    const assembled = assembler.message
+    const assembled =
+      assembler.message && hasToolNames ? restoreToolNames(assembler.message, toolNames) : assembler.message
     if (!sawMessageStop) {
       return {
         ...resultBase,
@@ -598,8 +793,9 @@ export async function runApiInference({
 
   let committed = false
   let sawStop = false
-  await readUpstreamLines(async (line) => {
-    if (redaction) line = await restoreSseLine(line, redaction)
+  const sseMasker = personaResponseMask ? createPersonaResponseSseMasker(personaResponseMask) : null
+  const emitStreamLine = (rawLine) => {
+    let line = rawLine
     if (personaHideTokens) line = converters.hidePersonaUsageInSseLine(line, personaHideTokens, cacheTtl) || line
     if (String(line).includes('message_stop')) sawStop = true
     if (!committed && String(line).startsWith('data:')) {
@@ -609,6 +805,7 @@ export async function runApiInference({
     if (protocol === 'anthropic.messages') {
       if (!res.headersSent) converters.writeSSEHeaders(res)
       res.write(String(line).endsWith('\n') ? String(line) : `${line}\n`)
+      onPublicLine?.(line)
       return
     }
     const writeChunks = (chunks) => {
@@ -620,15 +817,42 @@ export async function runApiInference({
     else if (protocol === 'openai.completions')
       writeChunks(converters.claudeSSELineToOpenAICompletionChunks(line, state))
     else writeChunks(converters.claudeSSELineToResponsesEvents(line, state))
+  }
+  await readUpstreamLines(async (line) => {
+    if (redaction) line = await restoreSseLine(line, redaction)
+    if (hasToolNames) line = restoreToolNamesInSSELine(line, toolNames)
+    if (sseMasker) {
+      for (const maskedLine of sseMasker.transformLine(line)) emitStreamLine(maskedLine)
+      return
+    }
+    emitStreamLine(line)
   })
+  if (sseMasker) {
+    for (const tailLine of sseMasker.flush()) emitStreamLine(tailLine)
+  }
 
   const failure = classifierFailure()
   if (failure) return { ...failure, ...timing.snapshot(), committed }
+
+  if (streamError) {
+    return {
+      ...resultBase,
+      ...timing.snapshot(),
+      body: streamError,
+      upstreamError: buildUpstreamError(streamError),
+      status: mapUpstreamError(200, streamError).status,
+      ok: false,
+      committed,
+      usage: streamedUsage,
+      terminalState: 'rejected',
+    }
+  }
 
   return {
     ...resultBase,
     ...timing.snapshot(),
     usage: streamedUsage,
+    stopReason: streamStopReason,
     ok: resultBase.ok && (deliveryMode !== 'verified' || sawStop),
     terminalState: sawStop ? 'verified' : committed ? 'incomplete' : 'rejected',
     committed,
@@ -637,7 +861,11 @@ export async function runApiInference({
 
 async function runOpenAIResponsesUpstream({
   upstream,
+  signal,
   resultBase,
+  picked = null,
+  store = null,
+  scheduler = null,
   protocol,
   inbound,
   clientStream,
@@ -686,7 +914,7 @@ async function runOpenAIResponsesUpstream({
     }
   }
 
-  await readLines(upstream, async (line, receivedAt) => {
+  await readLinesUntilAbort(signal, upstream, async (line, receivedAt) => {
     if (conversionError) return
     const raw = String(line || '')
     const event = openAIResponsesSseEvent(raw)
@@ -713,12 +941,24 @@ async function runOpenAIResponsesUpstream({
     writeStreamLine(raw)
   })
 
-  if (!clientStream) {
-    if (terminalFailure)
-      return mappedOpenAIResponsesFailure(resultBase, terminalFailure, committed, {
-        usage: streamedUsage,
-        ...timing.snapshot(),
+  const finishTerminalFailure = () => {
+    const out = mappedOpenAIResponsesFailure(resultBase, terminalFailure, committed, {
+      usage: streamedUsage,
+      ...timing.snapshot(),
+    })
+    if (out.status === 429) {
+      applyApiKeyCooldown({
+        store,
+        scheduler,
+        picked,
+        retryAfter: terminalFailure?.error?.retry_after ?? resultBase?.headers?.['retry-after'],
       })
+    }
+    return out
+  }
+
+  if (!clientStream) {
+    if (terminalFailure) return finishTerminalFailure()
     let assembled
     let outBody
     try {
@@ -752,11 +992,7 @@ async function runOpenAIResponsesUpstream({
       committed,
     }
   }
-  if (terminalFailure)
-    return mappedOpenAIResponsesFailure(resultBase, terminalFailure, committed, {
-      usage: streamedUsage,
-      ...timing.snapshot(),
-    })
+  if (terminalFailure) return finishTerminalFailure()
   if (conversionError)
     return {
       ...resultBase,
@@ -776,6 +1012,392 @@ async function runOpenAIResponsesUpstream({
     terminalState: completed ? 'verified' : committed ? 'incomplete' : 'rejected',
     committed,
     ...timing.snapshot(),
+  }
+}
+
+function geminiProtocolOf(protocol) {
+  switch (protocol) {
+    case 'google.gemini':
+      return 'gemini'
+    case 'anthropic.messages':
+      return 'anthropic'
+    case 'openai.chat':
+      return 'openai-chat'
+    case 'openai.responses':
+      return 'openai-responses'
+    default:
+      return null
+  }
+}
+
+async function runGeminiApiInference({
+  req,
+  res,
+  cfg,
+  scheduler,
+  picked,
+  store,
+  preset,
+  extraHeaders,
+  protocol,
+  inbound,
+  clientStream,
+  deliveryMode,
+  signal,
+  timeoutMs,
+  converters,
+  routing,
+  redactionPrincipal,
+  redactionSession,
+}) {
+  const geminiProto = geminiProtocolOf(protocol)
+  if (!geminiProto) {
+    return {
+      ok: false,
+      status: 400,
+      via: 'api-kernel',
+      body: {
+        type: 'error',
+        error: {
+          type: 'invalid_request_error',
+          code: 'gemini_unsupported_protocol',
+          message: `Unsupported inbound protocol for Gemini API endpoint: ${String(protocol)}`,
+        },
+      },
+      terminalState: 'rejected',
+    }
+  }
+
+  let parsed
+  try {
+    parsed = parseInboundToGemini(geminiProto, inbound, {
+      routeModel: picked.requested_model || inbound?.model || picked.upstream_model,
+      routeStream: clientStream,
+      headers: req?.headers || {},
+    })
+  } catch (error) {
+    return {
+      ok: false,
+      status: Number.isInteger(error?.status) ? error.status : 400,
+      via: 'api-kernel',
+      body: {
+        type: 'error',
+        error: {
+          type: 'invalid_request_error',
+          code: error?.code || 'gemini_invalid_request',
+          message: String(error?.message || 'Invalid Gemini request.'),
+        },
+      },
+      terminalState: 'rejected',
+    }
+  }
+
+  const inboundModel = picked.requested_model || inbound?.model || picked.upstream_model
+  const defaultGeminiEffort =
+    resolveGeminiDefaultEffort(picked.upstream_model) ?? resolveGeminiDefaultEffort(inboundModel)
+  let body = buildGeminiRequest(
+    { ...parsed, model: picked.upstream_model },
+    { target: 'gemini', defaultEffort: defaultGeminiEffort },
+  )
+  const redactionState = await ensureRedaction(routing || {}, { projectRoot: cfg?.paths?.project })
+  const redaction = redactionState.enabled
+    ? { principal: redactionPrincipal, session: redactionSession, maxBodyBytes: redactionState.maxBodyBytes }
+    : null
+  if (redaction) body = await maskJson(body, redaction)
+
+  const authHeaders = upstreamAuthHeaders('gemini', picked.key.api_key, {
+    ...extraHeaders,
+    auth_scheme: picked.endpoint.auth_scheme || extraHeaders.auth_scheme || extraHeaders.anthropic_apikey_auth_scheme,
+  })
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'text/event-stream',
+    ...authHeaders,
+  }
+
+  const timing = createStreamTiming()
+  const dialVersion = async (version) =>
+    await forwardApi({
+      cfg,
+      url: geminiGenerateUrl(preset.base_url, picked.upstream_model, { stream: true, version }),
+      headers,
+      body,
+      proxyUrl: picked.key.proxy_url,
+      signal,
+      timeoutMs,
+    })
+
+  let upstream
+  try {
+    upstream = await dialVersion('v1beta')
+    const ct = String(upstream.headers?.['content-type'] || '').toLowerCase()
+    if (upstream.statusCode === 404 || upstream.statusCode === 405 || ct.includes('text/html')) {
+      try {
+        upstream.resume?.()
+      } catch {}
+      upstream = await dialVersion('v1')
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      status: 502,
+      via: 'api-kernel',
+      body: {
+        type: 'error',
+        error: {
+          type: 'api_error',
+          code: error.code || 'api_kernel_transport',
+          message: String(error.message || error).slice(0, 300),
+        },
+      },
+      terminalState: 'transport_error',
+      transportError: true,
+    }
+  }
+
+  const status = Number(upstream.statusCode) || 502
+  if (status === 429) {
+    applyApiKeyCooldown({
+      store,
+      scheduler,
+      picked,
+      retryAfter: upstream.headers?.['retry-after'],
+    })
+  }
+
+  const reasoningEffort = resolveGeminiReasoningEffort({
+    inbound,
+    parsed,
+    outboundBody: body,
+    model: inboundModel,
+    upstreamModel: picked.upstream_model,
+    defaultEffort: defaultGeminiEffort,
+  })
+  const actualReasoningEffort = resolveActualGeminiReasoningEffort({
+    parsed,
+    outboundBody: body,
+    upstreamModel: picked.upstream_model,
+    defaultEffort: defaultGeminiEffort,
+  })
+  const resultBase = {
+    ok: status >= 200 && status < 300,
+    status,
+    upstreamStatus: status,
+    via: 'api-kernel',
+    vmId: null,
+    accountId: picked.key.id,
+    endpointId: picked.endpoint.id,
+    model: picked.upstream_model,
+    headers: { ...(upstream.headers || {}) },
+    outboundBody: body,
+    outboundBodySource: 'gemini_api',
+    reasoningEffort,
+    actualReasoningEffort,
+  }
+
+  if (status >= 400) {
+    const payload = await readApiJson(upstream).catch(() => ({}))
+    const isJson = payload != null && typeof payload === 'object'
+    const message = isJson ? payload?.error?.message || payload?.message || `upstream ${status}` : `upstream ${status}`
+    const upstreamCode = isJson ? String(payload?.error?.code || payload?.code || '').trim() : ''
+    const contentCode = isContentPolicyErrorCode(upstreamCode) ? upstreamCode.toLowerCase() : ''
+    return {
+      ...resultBase,
+      ok: false,
+      body: {
+        type: 'error',
+        error: {
+          ...(contentCode ? { code: contentCode } : {}),
+          type: 'api_error',
+          message: String(message).slice(0, 300),
+        },
+      },
+      upstreamError: {
+        code: upstreamCode || null,
+        type: isJson ? payload?.error?.type || null : null,
+        message: String(message),
+      },
+      terminalState: 'rejected',
+    }
+  }
+
+  const decoder = createGeminiEventDecoder({ fallbackModel: inboundModel })
+  const collector = createGeminiCollector({ fallbackModel: inboundModel })
+  const encoder = clientStream ? createGeminiProtocolStreamEncoder(geminiProto, { model: inboundModel }) : null
+  let streamError = null
+  let committed = false
+  let sawFirstByte = false
+  const emit = (event) => {
+    const at = Date.now()
+    if (event.kind === 'start') {
+      timing.observe({ type: 'message_start' }, at)
+    } else if (
+      event.kind === 'text' ||
+      event.kind === 'thinking' ||
+      event.kind === 'tool_call' ||
+      event.kind === 'image'
+    ) {
+      timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, at)
+    } else if (event.kind === 'stop') {
+      timing.observe({ type: 'message_delta', delta: { stop_reason: event.stopReason || 'end_turn' } }, at)
+    }
+    collector.push(event)
+    if (event.kind === 'error' && !streamError) {
+      streamError = event
+      return
+    }
+    if (!clientStream || !encoder) return
+    const chunk = encoder.push(event)
+    if (!chunk) return
+    if (res.destroyed || res.closed || res.writableEnded) return
+    if (!res.headersSent) converters.writeSSEHeaders(res)
+    committed = true
+    res.write(chunk)
+  }
+  const splitter = createSseFrameSplitter((frame) => {
+    decoder.decodeSseFrame(frame, emit)
+  })
+  try {
+    for await (const chunk of upstream) {
+      if (!sawFirstByte) {
+        sawFirstByte = true
+        timing.observe({ type: 'message_start' }, Date.now())
+      }
+      const piece = redaction ? await restoreSseLine(chunk.toString('utf8'), redaction) : chunk
+      splitter.push(piece)
+    }
+  } catch (error) {
+    if (!isAbortReadError(signal, error)) throw error
+  }
+  splitter.flush()
+  decoder.flush?.(emit)
+
+  const collected = collector.result()
+  const webSearches = Array.isArray(collected.searches) ? collected.searches.length : 0
+  const rawCacheWrite =
+    collected.usage?.cache_creation_input_tokens ??
+    collected.usage?.cache_creation_tokens ??
+    collected.usage?.cached_write_tokens ??
+    collected.usage?.cachedWriteTokens
+  const cacheWrite =
+    rawCacheWrite != null && Number.isFinite(Number(rawCacheWrite)) ? Math.max(0, Number(rawCacheWrite)) : null
+  const usage = collected.usage
+    ? {
+        input_tokens: collected.usage.input_tokens || 0,
+        output_tokens: collected.usage.output_tokens || 0,
+        ...(collected.usage.cache_read_tokens
+          ? {
+              cache_read_input_tokens: collected.usage.cache_read_tokens,
+              cache_read_tokens: collected.usage.cache_read_tokens,
+            }
+          : {}),
+        ...(cacheWrite != null
+          ? {
+              cache_creation_input_tokens: cacheWrite,
+              cache_creation_tokens: cacheWrite,
+            }
+          : {}),
+        ...(collected.usage.reasoning_tokens ? { reasoning_tokens: collected.usage.reasoning_tokens } : {}),
+        ...(webSearches > 0 ? { web_search_requests: webSearches } : {}),
+      }
+    : null
+
+  if (streamError) {
+    const errStatus =
+      Number(streamError.status) >= 400 && Number(streamError.status) < 600 ? Number(streamError.status) : 502
+    const errCode = streamError.code || 'gemini_inference_failed'
+    const errMsg = streamError.message || 'Gemini stream error'
+    if (errStatus === 429) {
+      applyApiKeyCooldown({
+        store,
+        scheduler,
+        picked,
+        retryAfter: streamError.retry_after ?? resultBase?.headers?.['retry-after'],
+      })
+    }
+    if (clientStream && res.headersSent) {
+      try {
+        res.write(formatGeminiProtocolStreamError(geminiProto, errStatus, errCode, errMsg))
+      } catch {}
+    }
+    return {
+      ...resultBase,
+      ...timing.snapshot(),
+      ok: false,
+      status: errStatus,
+      body: { type: 'error', error: { type: 'api_error', code: errCode, message: errMsg } },
+      upstreamError: buildUpstreamError(streamError, errMsg),
+      usage,
+      committed,
+      terminalState: committed ? 'incomplete' : 'rejected',
+    }
+  }
+
+  const hasContent = Boolean(
+    collected.sawFinish || collected.text || collected.toolCalls.length || collected.images.length,
+  )
+  if (!hasContent) {
+    if (signal?.aborted) {
+      return {
+        ...resultBase,
+        ...timing.snapshot(),
+        ok: false,
+        status: 499,
+        clientCancelled: true,
+        usage,
+        committed,
+        terminalState: 'cancelled',
+      }
+    }
+    return {
+      ...resultBase,
+      ...timing.snapshot(),
+      ok: false,
+      status: 502,
+      body: {
+        type: 'error',
+        error: {
+          type: 'api_error',
+          code: 'gemini_inference_invalid_output',
+          message: 'Empty Gemini upstream response.',
+        },
+      },
+      usage,
+      committed,
+      terminalState: committed ? 'incomplete' : 'rejected',
+    }
+  }
+  if (!collected.sawFinish) {
+    timing.observe({ type: 'message_stop' }, Date.now())
+  }
+
+  if (clientStream) {
+    const tail = encoder.finish()
+    if (tail && !res.destroyed && !res.closed && !res.writableEnded) {
+      if (!res.headersSent) converters.writeSSEHeaders(res)
+      committed = true
+      res.write(tail)
+    }
+    return {
+      ...resultBase,
+      ...timing.snapshot(),
+      ok: resultBase.ok && (deliveryMode !== 'verified' || collected.sawFinish || committed),
+      usage,
+      stopReason: collected.stopReason || 'end_turn',
+      committed,
+      terminalState: collected.sawFinish ? 'verified' : committed ? 'incomplete' : 'rejected',
+    }
+  }
+
+  return {
+    ...resultBase,
+    ...timing.snapshot(),
+    ok: true,
+    body: renderGeminiProtocolResponse(geminiProto, collected, { model: inboundModel }),
+    usage,
+    stopReason: collected.stopReason || 'end_turn',
+    committed: true,
+    terminalState: 'verified',
   }
 }
 

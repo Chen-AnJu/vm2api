@@ -17,6 +17,7 @@
  */
 
 import crypto from 'node:crypto'
+import { isOverlap } from '../core/handover.mjs'
 import fs from 'node:fs'
 import net from 'node:net'
 import tls from 'node:tls'
@@ -36,6 +37,7 @@ export const GATE_DIAL_TIMEOUT_MS = 3_000
 const GATE_MOUNT = '/etc/kin-slot-gate'
 const PREFACE = 'KSG1'
 const REPLY_MAX = 64
+const PREFACE_MAX = 512
 const SLOT_IMAGE_PREFIX = 'vm2api/kin-slot-'
 const CERT_WAIT_TRIES = 20
 const CERT_WAIT_MS = 250
@@ -64,6 +66,15 @@ function gateError(code, message) {
   return Object.assign(new Error(message), { code })
 }
 
+function isSafePrefaceToken(value) {
+  if (typeof value !== 'string' || value.length === 0) return false
+  for (let i = 0; i < value.length; i += 1) {
+    const c = value.charCodeAt(i)
+    if (c <= 0x20 || c >= 0x7f) return false
+  }
+  return true
+}
+
 /**
  * Open one gate connection for `vmId`'s `kind` socket ('kernel' | 'worker'), or
  * 'ping'. Resolves `{ sock, ready }` as soon as TLS is up, the pinned
@@ -86,10 +97,22 @@ export function dialGate({
   timeoutMs = GATE_DIAL_TIMEOUT_MS,
 }) {
   return new Promise((resolveConn, rejectConn) => {
-    if (!pin) {
+    const normalizedPin = typeof pin === 'string' ? pin.trim().replaceAll(':', '').toLowerCase() : ''
+    if (!/^[0-9a-f]{64}$/.test(normalizedPin)) {
       rejectConn(gateError('gate_cert_mismatch', 'no pinned gate certificate'))
       return
     }
+    const prefaceLine = `${PREFACE} ${token} ${vmId} ${kind}\n`
+    if (
+      !isSafePrefaceToken(token) ||
+      !isSafePrefaceToken(vmId) ||
+      !isSafePrefaceToken(kind) ||
+      Buffer.byteLength(prefaceLine, 'utf8') > PREFACE_MAX
+    ) {
+      rejectConn(gateError('gate_bad_request', 'invalid gate preface'))
+      return
+    }
+    const expectedPinBuf = Buffer.from(normalizedPin, 'hex')
     const sock = tls.connect({
       host: address,
       port,
@@ -127,7 +150,7 @@ export function dialGate({
         if (buf.length > REPLY_MAX) fail(gateError('gate_bad_reply', 'gate reply too long'))
         return
       }
-      const reply = buf.subarray(0, nl).toString('utf8')
+      const reply = buf.subarray(0, nl).toString('utf8').replace(/\r$/, '')
       if (reply !== 'OK') {
         const code = /^ERR ([a-z_]+)$/.exec(reply)?.[1] || 'bad_reply'
         fail(gateError(`gate_${code}`, `gate refused: ${code}`))
@@ -142,14 +165,19 @@ export function dialGate({
       resolveReady(sock)
     }
     sock.once('secureConnect', () => {
-      const presented = sock.getPeerCertificate()?.fingerprint256?.replaceAll(':', '').toLowerCase()
-      if (presented !== pin) {
+      const presented = sock.getPeerCertificate()?.fingerprint256?.replaceAll(':', '').toLowerCase() || ''
+      const presentedBuf = /^[0-9a-f]{64}$/.test(presented) ? Buffer.from(presented, 'hex') : null
+      if (
+        !presentedBuf ||
+        presentedBuf.length !== expectedPinBuf.length ||
+        !crypto.timingSafeEqual(presentedBuf, expectedPinBuf)
+      ) {
         fail(gateError('gate_cert_mismatch', 'gate certificate does not match the pinned one'))
         return
       }
       connected = true
       sock.on('data', onData)
-      sock.write(`${PREFACE} ${token} ${vmId} ${kind}\n`)
+      sock.write(prefaceLine)
       resolveConn({ sock, ready })
     })
     sock.once('error', (err) => fail(gateError('gate_unreachable', err.message)))
@@ -247,9 +275,13 @@ export async function ensureNodeGate({ client, host, docker }, link, gateBin) {
   const { digest, spec } = gateContainer({ host, imageRef, body, binaryDigest })
   const existing = await inspectContainerOrNull(docker, GATE_CONTAINER)
   let changed = false
-  if (
-    !(existing?.State?.Running && !existing.State.Restarting && existing.Config?.Labels?.['kin.gate.cfg'] === digest)
-  ) {
+  const running = existing?.State?.Running && !existing.State.Restarting
+  if (running && existing.Config?.Labels?.['kin.gate.cfg'] !== digest && isOverlap()) {
+    // Blue/green overlap: recreating the gate would cut the draining controller's direct streams.
+    // The caller retries once the overlap ends.
+    return { changed: false, deferred: true, image: imageRef, certSha256: await readGateCert(client, host) }
+  }
+  if (!(running && existing.Config?.Labels?.['kin.gate.cfg'] === digest)) {
     const dir = `${host.root}/gate`
     await runRemote(
       client,

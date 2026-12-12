@@ -10,6 +10,7 @@
 import fs from 'node:fs'
 import {
   kernelFaults,
+  rustKernelBusy,
   rustKernelHealth,
   rustKernelNeedsRestart,
   rustKernelProcessUp,
@@ -17,18 +18,23 @@ import {
 } from './rust-kernel-client.mjs'
 import {
   ensureRustKernel,
-  readExistingKernelConfig,
   dataplaneUsesCcNode,
-  WRAP_SLOT_MAX,
+  kernelCapacityOptions,
+  kernelSlotsConverge,
+  requestedCragSessionSlots,
+  wrapHopInflight,
+  wrapSlotCount,
   slotContainerName,
 } from './rust-kernel-supervisor.mjs'
 import { resolveInferenceEngine } from '../vm/slot-engine.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { dockerRequest } from '../cluster/docker-remote.mjs'
 import { clusterManager, vmNodeId } from '../cluster/placement.mjs'
-import { vmTimeoutTracker } from '../pool/failover-runner.mjs'
+import { TIMEOUT_FAULT_PREFIX, vmTimeoutTracker } from '../pool/failover-runner.mjs'
+import { clearStaleRuntimeMaintenanceHold, clearUnschedulable, getVm } from '../vm/vm-registry.mjs'
 import path from 'node:path'
 import { checkCragLicense } from '../vm/crag-license.mjs'
+import { withCragRuntimeAdmission } from '../vm/slot-runtime-admission.mjs'
 
 /** A failed observation is not evidence of a dead container. Use the slot's own host, including KVM runners. */
 export async function observeWatchdogContainer(
@@ -48,11 +54,14 @@ export async function observeWatchdogContainer(
       })
       if (res.status === 404) return { state: 'missing' }
       if (res.status !== 200) return { state: 'unknown' }
-      const state = JSON.parse(res.body.toString('utf8'))?.State
-      if (state?.Paused === true) return { state: 'paused' }
-      if (state?.Restarting === true) return { state: 'restarting' }
+      const container = JSON.parse(res.body.toString('utf8'))
+      const state = container?.State
+      if (state?.Paused === true || state?.Status === 'paused') return { state: 'paused' }
+      if (state?.Restarting === true || state?.Status === 'restarting') return { state: 'restarting' }
       if (state?.Running === true) return { state: 'running' }
-      if (state?.Running === false && ['created', 'exited', 'dead'].includes(state.Status)) return { state: 'stopped' }
+      if (state?.Running === false && ['created', 'exited', 'dead'].includes(state.Status)) {
+        return { state: 'stopped', restartDisabled: container.HostConfig?.RestartPolicy?.Name === 'no' }
+      }
       return { state: 'unknown' }
     })
     // Covers connector/SSH setup too, before dockerRequest's own HTTP timeout starts.
@@ -94,6 +103,8 @@ export function normalizeKernelWatchdogConfig(raw = {}) {
     timeout_ms: clampInt(raw.timeout_ms, 3000, 60_000, DEFAULT_KERNEL_WATCHDOG.timeout_ms),
     restart_backoff_sec: backoff.length ? backoff : [...DEFAULT_KERNEL_WATCHDOG.restart_backoff_sec],
     restart_window_sec: clampInt(raw.restart_window_sec, 60, 86_400, DEFAULT_KERNEL_WATCHDOG.restart_window_sec),
+    // fault 后保留低频重试的间隔；0 = 维持旧行为（fault 后永久跳过，等人工恢复）。
+    fault_retry_sec: raw.fault_retry_sec === 0 ? 0 : clampInt(raw.fault_retry_sec, 60, 86_400, 3600),
   }
 }
 
@@ -110,6 +121,10 @@ export function isKernelWatchdogTarget(vm, routing = {}) {
 
 /** Remote node probes cross an SSH relay; allow transport jitter beyond the previous 3s probe timeout. */
 export const NODE_SLOT_HEALTH_TIMEOUT_MS = 8000
+
+// A lock younger than this may still belong to a start / panel action in
+// flight; only stale leftovers are lifted automatically.
+const STALE_RUNTIME_LOCK_MS = 10 * 60_000
 export const NODE_SLOT_FAILURES_BEFORE_RESTART = 3
 
 function clusterRelayPaths(nodeId, vmId) {
@@ -137,11 +152,29 @@ export function watchdogProbeVm(vm, { relayPaths = clusterRelayPaths, exists = f
   }
 }
 
-function kernelSlotMismatch(exec) {
+export function kernelSlotMismatch(exec, health, routing) {
   const configPath = rustKernelPaths(exec).configPath
   if (!configPath) return false
-  const n = Number(readExistingKernelConfig(configPath).slots_per_worker)
-  return Number.isFinite(n) && n !== WRAP_SLOT_MAX
+  const requested = routing?.inference ? requestedCragSessionSlots(exec.vm, routing) : undefined
+  const capacityOptions = kernelCapacityOptions(exec, exec.vm, health)
+  return kernelSlotsConverge(configPath, health, wrapSlotCount(exec.vm, routing, capacityOptions), requested)
+}
+
+/**
+ * CRAG V5.1 locks its PrincipalController to the first loaded account_uuid.
+ * When vm.json holds a different account_uuid than the running kernel reports,
+ * every request on that slot fails with 409 principal_identity_drift until restart.
+ */
+export function rustKernelPrincipalDrifted(vm, health) {
+  if (!rustKernelProcessUp(health)) return false
+  const expected = String(vm?.claude?.account_uuid || vm?.account_uuid || '')
+    .trim()
+    .toLowerCase()
+  const locked = String(health?.principal_account_uuid || health?.principal?.principal_account_uuid || '')
+    .trim()
+    .toLowerCase()
+  if (!expected || !locked) return false
+  return expected !== locked
 }
 
 export function createKernelWatchdog({
@@ -164,10 +197,12 @@ export function createKernelWatchdog({
   let inTick = false
   // vmId -> { attempts: [ms], nextAt }
   const restarts = new Map()
+  // fault-retry：vmId -> faulted 槽下次允许低频重试的时刻（ms）。健康恢复或 reset() 时清除。
+  const faultRetryAt = new Map()
   // Remote transport failures can be relay/gate jitter, not a dead kernel.
   const nodeProbeFailures = new Map()
   // VMs under an operator power cycle: the watchdog must not restart them mid-cycle.
-  const held = new Set()
+  const held = new Map()
   // vmId -> this tick's pending check/restart, so hold() can wait for it to settle.
   const inflight = new Map()
   let healingBridges = false
@@ -184,7 +219,19 @@ export function createKernelWatchdog({
   }
 
   function restartBudget(vm, reason, at) {
-    if (kernelFaults.has(vm.id)) return false
+    if (kernelFaults.has(vm.id)) {
+      // fault 后不再永久死锁：按 fault_retry_sec 保留低频重试预算，让暂态故障
+      // （升级窗口、传输抖动、带宽拥塞）耗尽 backoff 后仍可自愈；一旦健康恢复，
+      // checkVm 的 kernelFaults.delete 分支会清 fault 并重置预算。真死的槽每小时
+      // 也只多试一次，不会风暴。fault_retry_sec=0 时维持旧行为（永久跳过）。
+      const retryMs = config.fault_retry_sec * 1000
+      if (retryMs <= 0) return false
+      const next = faultRetryAt.get(vm.id) || 0
+      if (at < next) return false
+      if (!restarts.has(vm.id)) restarts.set(vm.id, { attempts: [], nextAt: at })
+      faultRetryAt.set(vm.id, at + retryMs)
+      return true
+    }
     const state = restarts.get(vm.id) || { attempts: [], nextAt: at + config.restart_backoff_sec[0] * 1000 }
     state.attempts = state.attempts.filter((t) => at - t < config.restart_window_sec * 1000)
     restarts.set(vm.id, state)
@@ -193,6 +240,9 @@ export function createKernelWatchdog({
     if (state.attempts.length >= backoff.length) {
       const fault = `kernel unhealthy after ${state.attempts.length} recovery attempts: ${reason}`
       kernelFaults.set(vm.id, fault)
+      // fault 确立时刻即低频重试的冷却起点：下一个重试窗口从现在起算，避免
+      // 刚耗尽 backoff 又立刻多试一次（等于把 backoff 轮数悄悄 +1）。
+      faultRetryAt.set(vm.id, at + config.fault_retry_sec * 1000)
       console.error(`[kernel-watchdog] ${vm.id} faulted; scheduling skips it: ${fault}`)
       if (typeof onFault === 'function') {
         try {
@@ -214,39 +264,37 @@ export function createKernelWatchdog({
     state.nextAt = at + nextDelay * 1000
   }
 
-  /** L4 gate for container revival, where the failed runtime state is confirmed. */
-  function admitRestart(vm, reason, at) {
-    if (!restartBudget(vm, reason, at)) return false
-    const state = restarts.get(vm.id)
-    state.attempts.push(at)
-    const nextDelay = config.restart_backoff_sec[state.attempts.length] ?? config.interval_sec
-    state.nextAt = at + nextDelay * 1000
-    return true
-  }
-
   /** One VM's check. `held` is re-read after every await: an operator cycle may start mid-check. */
-  async function reviveDownContainer(vm, state) {
+  async function reviveDownContainer(vm, state, admit) {
     if (vm.status !== 'running' || typeof revive !== 'function') return
-    if (!admitRestart(vm, `container ${state}`, now())) return
-    const revived = await revive(vm)
-    if (!revived?.ok) console.warn(`[kernel-watchdog] ${vm.id} boot failed: ${revived?.error || revived?.code}`)
+    if (!restartBudget(vm, `container ${state}`, now())) return
+    const revived = await admit(async () => {
+      recordRestart(vm, now())
+      return revive(vm)
+    })
+    if (revived && !revived.ok) console.warn(`[kernel-watchdog] ${vm.id} boot failed: ${revived.error || revived.code}`)
   }
 
   async function checkVm(vm, routing) {
     const home = typeof homeDirFor === 'function' ? homeDirFor(vm) : null
-    const licensed = checkCragLicense(home ? path.resolve(home, '../../..') : '', vm, routing)
+    const root = home ? path.resolve(home, '../../..') : ''
+    const licensed = checkCragLicense(root, vm, routing)
     if (!licensed.ok) return // Activation, not container recovery, repairs licensing failures.
+    const admit = (run) =>
+      withCragRuntimeAdmission(vm, root, { routing, action: 'recovery' }, () => {
+        if (!held.has(vm.id)) return run()
+      })
     const probed = probeVm(vm)
     if (!probed) {
       // The kernel cannot be probed without its relay; only a container that is really down is revived.
       const observed = await observeRuntime(vm)
       if (held.has(vm.id) || !['missing', 'stopped', 'restarting'].includes(observed?.state)) return
-      return reviveDownContainer(vm, observed.state)
+      return reviveDownContainer(vm, observed.state, admit)
     }
     const exec = {
       vmId: vm.id,
       vm: probed,
-      homeDir: typeof homeDirFor === 'function' ? homeDirFor(vm) : null,
+      homeDir: home,
     }
     const current = await health(exec, { timeoutMs: vmNodeId(vm) ? NODE_SLOT_HEALTH_TIMEOUT_MS : 800 })
     if (held.has(vm.id)) return
@@ -257,35 +305,112 @@ export function createKernelWatchdog({
     } else {
       nodeProbeFailures.delete(vm.id)
     }
-    // cc-node is the crag worker. Restarting a live kernel SIGKILLs it.
+    // The cc dataplane's worker is cc-node. Restarting a live kernel SIGKILLs it.
     if (dataplaneUsesCcNode(exec) && rustKernelProcessUp(current)) return
-    if (!rustKernelNeedsRestart(current)) {
+    let freshVm = vm
+    let principalDrift = rustKernelPrincipalDrifted(vm, current)
+    if (principalDrift && home && path.resolve(home, '..').endsWith(path.join('/vms', vm.id))) {
+      const latest = getVm(path.resolve(home, '../../..'), vm.id)
+      if (latest) {
+        freshVm = latest
+        principalDrift = rustKernelPrincipalDrifted(freshVm, current)
+      }
+    }
+    if (!rustKernelNeedsRestart(current) && !principalDrift) {
+      // A start that timed out on a flaky node link leaves runtime_start_failed
+      // behind while the container itself never died; a healthy kernel proves the
+      // leftover wrong. Lift only that lock, only once it is stale, so a start or
+      // panel action in flight keeps its own bookkeeping.
+      const lockedAt = Date.parse(vm.unschedulable?.at || '') || 0
+      if (
+        vm.unschedulable?.reason === 'runtime_start_failed' &&
+        lockedAt > 0 &&
+        now() - lockedAt >= STALE_RUNTIME_LOCK_MS &&
+        home &&
+        path.resolve(home, '..').endsWith(path.join('/vms', vm.id))
+      ) {
+        const cleared = clearUnschedulable(path.resolve(home, '../../..'), vm.id, {
+          by: 'runtime_recovered',
+          only: ['runtime_start_failed'],
+        })
+        if (cleared) {
+          console.warn(`[kernel-watchdog] ${vm.id} kernel healthy; stale runtime_start_failed lifted`)
+          vm.unschedulable = null
+        }
+      }
+      // A control-plane restart can kill a withSlotMaintenance cutover mid-flight
+      // and leak its operation-scoped hold onto a healthy slot. Live cutovers keep
+      // the watchdog held off (withSlotMaintenance calls watchdog.hold), so a stale
+      // slot-runtime: hold visible here belongs to an operation that is gone.
+      const heldAt = Date.parse(vm.schedule_hold?.at || '') || 0
+      if (
+        vm.schedule_hold?.reason === 'maintenance' &&
+        String(vm.schedule_hold?.detail?.tag || '').startsWith('slot-runtime:') &&
+        heldAt > 0 &&
+        now() - heldAt >= STALE_RUNTIME_LOCK_MS &&
+        home &&
+        path.resolve(home, '..').endsWith(path.join('/vms', vm.id))
+      ) {
+        const lifted = clearStaleRuntimeMaintenanceHold(path.resolve(home, '../../..'), vm.id, {
+          tag: vm.schedule_hold.detail.tag,
+          minAgeMs: STALE_RUNTIME_LOCK_MS,
+          now: now(),
+        })
+        if (lifted) {
+          console.warn(`[kernel-watchdog] ${vm.id} kernel healthy; stale slot-runtime maintenance hold lifted`)
+          vm.schedule_hold = null
+        }
+      }
       // Healthy again after a fault means someone fixed it: start a fresh budget.
       // Plain recovery keeps past attempts so a crash loop stays bounded by the window.
-      if (kernelFaults.delete(vm.id)) {
+      // A healthy process says nothing about inference that keeps hanging: a
+      // repeat timeout trip stays faulted until its hold runs out.
+      const timeoutHeld =
+        String(kernelFaults.get(vm.id) || '').startsWith(TIMEOUT_FAULT_PREFIX) &&
+        (vmTimeoutTracker?.faultHoldUntil?.(vm.id, now()) || 0) > now()
+      if (!timeoutHeld && kernelFaults.delete(vm.id)) {
         restarts.delete(vm.id)
+        faultRetryAt.delete(vm.id)
         vmTimeoutTracker?.reset?.(vm.id)
       }
       // Config convergence, not a failure: outside the restart budget.
-      if (kernelSlotMismatch(exec)) {
+      if (kernelSlotMismatch(exec, current, routing)) {
         const observed = await observeRuntime(vm)
-        if (!held.has(vm.id) && observed?.state === 'running') await ensure(exec, { timeoutMs: config.timeout_ms })
+        if (!held.has(vm.id) && observed?.state === 'running')
+          await admit(() => ensure(exec, { timeoutMs: config.timeout_ms }))
       }
       return
     }
-    const reason = current?.unhealthy_reason || current?.error || 'kernel process down'
-    const observed = await observeRuntime(vm)
+    if (principalDrift && !rustKernelNeedsRestart(current)) {
+      const activeJobs =
+        wrapHopInflight(exec) +
+        Number(current?.active || 0) +
+        Number(current?.waiting || 0) +
+        Number(current?.active_requests || 0)
+      if (rustKernelBusy(current) || activeJobs > 0) return
+    }
+    const reason = principalDrift
+      ? `principal_identity_drift (locked=${current?.principal_account_uuid || current?.principal?.principal_account_uuid || 'unknown'} expected=${freshVm?.claude?.account_uuid || freshVm?.account_uuid || 'unknown'})`
+      : current?.unhealthy_reason || current?.error || 'kernel process down'
+    const observed = await observeRuntime(freshVm)
     if (held.has(vm.id)) return
     // Permission/transport failures and deliberately paused containers never authorize recovery.
     if (!['running', 'missing', 'stopped', 'restarting'].includes(observed?.state)) return
-    if (observed.state !== 'running') return reviveDownContainer(vm, observed.state)
+    if (observed.state !== 'running') return reviveDownContainer(freshVm, observed.state, admit)
     const attemptAt = now()
-    if (!restartBudget(vm, reason, attemptAt)) return
+    if (!restartBudget(freshVm, reason, attemptAt)) return
+    const interrupted = await admit(() => restartKernel(freshVm, exec, reason, { force: principalDrift }))
+    if (interrupted?.ok === false)
+      console.warn(`[kernel-watchdog] ${vm.id} recovery refused: ${interrupted.error || interrupted.code}`)
+  }
+
+  async function restartKernel(vm, exec, reason, { force = false } = {}) {
     let result
     try {
       result = await ensure(exec, {
         timeoutMs: config.timeout_ms,
         healthTimeoutMs: vmNodeId(vm) ? NODE_SLOT_HEALTH_TIMEOUT_MS : 800,
+        ...(force ? { force: true } : {}),
       })
     } catch (error) {
       recordRestart(vm, now())
@@ -359,9 +484,18 @@ export function createKernelWatchdog({
       timer = null
     },
     tick,
+    ownerKeyedHolds: true,
+    isHeld(vmId) {
+      return held.has(vmId)
+    },
     /** Keep the watchdog off a VM; resolves once any check/restart already running for it has settled. */
-    hold(vmId) {
-      held.add(vmId)
+    hold(vmId, owner = 'legacy') {
+      let owners = held.get(vmId)
+      if (!owners) {
+        owners = new Set()
+        held.set(vmId, owners)
+      }
+      owners.add(owner)
       const pending = inflight.get(vmId)
       if (!pending) return Promise.resolve()
       return pending.then(
@@ -369,13 +503,16 @@ export function createKernelWatchdog({
         () => {},
       )
     },
-    release(vmId) {
-      held.delete(vmId)
+    release(vmId, owner = 'legacy') {
+      const owners = held.get(vmId)
+      owners?.delete(owner)
+      if (owners?.size === 0) held.delete(vmId)
     },
     /** Operator recovery: drop the L5 fault and spent budget so the next failure starts fresh. */
     reset(vmId) {
       const faulted = kernelFaults.delete(vmId)
       restarts.delete(vmId)
+      faultRetryAt.delete(vmId)
       vmTimeoutTracker?.reset?.(vmId)
       return { faulted }
     },

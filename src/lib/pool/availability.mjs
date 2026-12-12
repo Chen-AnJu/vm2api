@@ -7,6 +7,7 @@ import {
   effectiveRateWindow,
   headerHardBlocked,
   headerWindowOrEmpty,
+  noResetRejectUntilMs,
   parseResetMs,
   WINDOW_5H_MS,
   WINDOW_7D_MS,
@@ -31,7 +32,17 @@ export const REVOKE_TEXT = 'revoke'
 /** Dead grant only. Do not match stale-access 401 (`authentication_failed_after_refresh`) or `/usage` 429. */
 export const TRANSIENT_CREDENTIAL_REFRESH_FAIL = /worker_output_invalid|refresh_rejected|refresh_denied/i
 export const CREDENTIAL_REFRESH_FAIL =
-  /oauth_invalid_grant|invalid_grant|refresh_token_missing|refresh_token_invalid|refresh token not found|oauth_revoked|oauth_no_refresh|oauth_cleared|credential_refresh_failed|worker_output_invalid|refresh_rejected|refresh_denied/i
+  /oauth_invalid_grant|invalid_grant|refresh_token_missing|refresh_token_invalid|refresh token not found|oauth_revoked|oauth_no_refresh|oauth_cleared|credential_refresh_failed|worker_output_invalid|refresh_rejected|refresh_denied|token_revoked|invalidated oauth token/i
+/**
+ * Non-grant refresh failures that carry no revocation wording (e.g. worker's
+ * bare `refresh_failed` or `refresh_outcome_unknown`) and therefore miss
+ * `CREDENTIAL_REFRESH_FAIL`. Pre-exchange setup / transport codes
+ * (`proxy_required`, `config_failed`, `worker_upgrade_required`,
+ * `upstream_transport_error`) are intentionally excluded so proxy or config
+ * repairs can recover the slot instead of locking it as `no_credential`.
+ */
+export const EXPIRED_CREDENTIAL_REFRESH_FAIL =
+  /^(?:refresh_failed|oauth_refresh_failed|refresh_outcome_unknown|invalid_refresh_token|credential_required)$/i
 
 function liveAccessTtlMs(vm = {}, workerCredential = {}, expiresAt = null) {
   return (
@@ -44,6 +55,24 @@ function liveAccessTtlMs(vm = {}, workerCredential = {}, expiresAt = null) {
 
 function currentRefreshError(vm = {}, refreshError = null) {
   return refreshError || vm?.claude?.refresh_error || vm?.refresh_error || null
+}
+
+/**
+ * True when every expiry we can see for this slot is already in the past.
+ * Takes the latest of them so a stale control-plane copy cannot outvote a
+ * fresher ticket the worker reports. Unknown expiry is never "expired".
+ */
+export function isAccessExpiredEverywhere({
+  vm = {},
+  expiresAt = null,
+  workerCredential = null,
+  now = Date.now(),
+} = {}) {
+  const known = [expiresAt, workerCredential?.expires_at, vm?.claude?.expires_at, vm?.expires_at]
+    .map((v) => expiresAtToMs(v))
+    .filter((ms) => Number.isFinite(ms) && ms > 0)
+  if (!known.length) return false
+  return Math.max(...known) <= now
 }
 
 /** True when the slot already has a live access ticket after a later refresh. */
@@ -67,6 +96,20 @@ export function isCredentialRefreshFailed({
 } = {}) {
   if (isOfficialUsageRateLimited(probe)) return false
   const recordedError = currentRefreshError(vm, refreshError)
+  // Expired ticket + a recorded OAuth refresh failure cannot serve a single
+  // request: the CLI starts without a valid token and the slot only times out
+  // (the circuit then reports a "kernel fault"). Worker codes such as a bare
+  // `refresh_failed` carry no grant wording, so `CREDENTIAL_REFRESH_FAIL` below
+  // misses them. Limit this short-circuit to actual refresh failures so
+  // pre-exchange setup codes (`proxy_required`, `config_failed`,
+  // `worker_upgrade_required`) keep their recovery path after repair.
+  if (
+    recordedError &&
+    EXPIRED_CREDENTIAL_REFRESH_FAIL.test(String(recordedError).trim()) &&
+    isAccessExpiredEverywhere({ vm, expiresAt, workerCredential, now })
+  ) {
+    return true
+  }
   const transientRecorded = TRANSIENT_CREDENTIAL_REFRESH_FAIL.test(String(recordedError || ''))
   const accessOutlives = currentAccessOutlivesGrantError(
     vm,
@@ -196,6 +239,8 @@ function policyOf(input = {}) {
   return {
     limit_5h: Number(p.limit_5h ?? p.safety_ratio ?? fallback.limit_5h),
     limit_7d: Number(p.limit_7d ?? p.weekly_safety_ratio ?? fallback.limit_7d),
+    block_on_5h: p.block_on_5h !== false,
+    block_on_7d: p.block_on_7d !== false,
     gate: quotaGateOf(p),
   }
 }
@@ -334,7 +379,7 @@ export function evaluateAccount({
     )
   }
 
-  // sub2api IsSchedulable: live rate_limit_reset_at / overload_until win over passive Extra.
+  // Live rate_limit_reset_at / overload_until take precedence over passive usage data.
   if (hardBlock?.until > now) {
     const overloaded = hardBlock.reason === 'overloaded'
     return finish(base, {
@@ -355,7 +400,10 @@ export function evaluateAccount({
       usable: true,
       reason: 'quota_5h_header',
       window: '5h',
-      until: quotaUntilMs({ ...quota, reset_5h: quota.reset_5h || account.unified?.headers?.['5h']?.reset }, '5h', now),
+      until:
+        quotaUntilMs({ ...quota, reset_5h: quota.reset_5h || account.unified?.headers?.['5h']?.reset }, '5h', now) ||
+        noResetRejectUntilMs(account.unified || {}, '5h') ||
+        null,
     })
   }
   if (headerHardBlocked(account.unified || {}, '7d', now) || headerHardBlocked(quota, '7d', now)) {
@@ -366,7 +414,10 @@ export function evaluateAccount({
       usable: true,
       reason: 'quota_7d_header',
       window: '7d',
-      until: quotaUntilMs({ ...quota, reset_7d: quota.reset_7d || account.unified?.headers?.['7d']?.reset }, '7d', now),
+      until:
+        quotaUntilMs({ ...quota, reset_7d: quota.reset_7d || account.unified?.headers?.['7d']?.reset }, '7d', now) ||
+        noResetRejectUntilMs(account.unified || {}, '7d') ||
+        null,
     })
   }
 
@@ -397,7 +448,7 @@ export function evaluateAccount({
 
   const z5 = gateZone(u5, pol.limit_5h, pol.gate)
   const z7 = gateZone(u7, pol.limit_7d, pol.gate)
-  if (z5 === GATE_GATED) {
+  if (pol.block_on_5h && z5 === GATE_GATED) {
     return finish(base, {
       key: 'quota',
       text: '5h 限制',
@@ -408,7 +459,7 @@ export function evaluateAccount({
       until: resetUntilMs(w5.reset, now),
     })
   }
-  if (z7 === GATE_GATED) {
+  if (pol.block_on_7d && z7 === GATE_GATED) {
     return finish(base, {
       key: 'quota',
       text: '7d 限制',
@@ -495,9 +546,9 @@ export function evaluateAccount({
   })
 }
 
-/** Extra 5h/7d reject reasons that write restriction, not 调度关. */
+/** Extra quota-window reject reasons (5h / 7d / 24h / …) that write restriction, not 调度关. */
 export function isQuotaWindowReason(reason) {
-  return /^(quota_5h|quota_7d)/.test(String(reason || ''))
+  return /^quota_\d+[mhd]/.test(String(reason || ''))
 }
 
 /** Account-scope quota / 429 parks stored on temp_unschedulable_* + runtime cooldown. */
@@ -525,9 +576,11 @@ export function resolveScheduleState({
   availability = {},
   restrictionUntil = null,
   restrictionReason = null,
+  kernelFaulted = false,
   circuit = null,
   seats = null,
   sessions = null,
+  dailySessions = null,
   now = Date.now(),
 } = {}) {
   const record = vm || {
@@ -539,10 +592,12 @@ export function resolveScheduleState({
     vm: record,
     availability,
     restrictionReason,
+    kernelFaulted,
     restrictionUntil,
     circuit,
     seats,
     sessions,
+    dailySessions,
     now,
   })
 }
@@ -567,11 +622,6 @@ export function isQuotaLimitedAccount(account = {}, { now = Date.now(), policy =
 
 /** Panel + scheduler share this judgment. Green means the picker will select. */
 export function evaluateSlotView(input = {}) {
-  return evaluateAccount(input)
-}
-
-/** @deprecated use evaluateAccount */
-export function availabilityFromQuotaRefresh(input = {}) {
   return evaluateAccount(input)
 }
 

@@ -1,9 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
+import type {
+  ApiEndpoint,
+  ApiEndpointsPayload,
+} from '@/types/panel-api-endpoints'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { randomUUID } from '@/lib/random-uuid'
 import { cn } from '@/lib/utils'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -34,21 +40,29 @@ import {
   type AuthScheme,
   API_DEFAULTS,
   type ApiProtocol,
+  type BodyPolicy,
   DIRECT,
   type EndpointDraft,
+  activeKeyCooldowns,
+  asBodyPolicy,
   draftFromStored,
+  endpointBodyPolicyRequest,
+  endpointModelRequest,
   endpointSaveRequest,
+  patchCachedApiEndpoint,
 } from './endpoint-save'
 
 type ModelList = {
   models?: { id?: string; name?: string; alias?: string }[]
+  item?: { models?: { name: string; alias: string }[] }
 }
 
 function freshEndpoint(protocol: ApiProtocol = 'anthropic'): EndpointDraft {
   return {
-    id: crypto.randomUUID(),
+    id: randomUUID(),
     protocol,
     riskReviewEnabled: false,
+    bodyPolicy: 'caller',
     ...API_DEFAULTS[protocol],
     apiKey: '',
     proxyId: DIRECT,
@@ -65,20 +79,58 @@ export function AnthropicConsolePage() {
   const [allEndpoints, setEndpoints] = useState<EndpointDraft[]>([
     freshEndpoint('anthropic'),
     freshEndpoint('openai'),
+    freshEndpoint('gemini'),
   ])
-  const endpoints = allEndpoints.filter((item) => item.protocol === protocol)
+  const endpoints = useMemo(
+    () => allEndpoints.filter((item) => item.protocol === protocol),
+    [allEndpoints, protocol]
+  )
   const defaultUrl = API_DEFAULTS[protocol].baseUrl
   const [openProxy, setOpenProxy] = useState<string | null>(null)
-  const [models, setModels] = useState<string[]>([])
-  const [model, setModel] = useState('')
+  const [selectedModel, setModel] = useState('')
+  const models = useMemo(
+    () => [
+      ...new Set(
+        endpoints
+          .flatMap((endpoint) => [
+            ...(endpoint.savedModels || []),
+            ...(endpoint.fetchedModels || []),
+          ])
+          .map((name) => name.trim())
+          .filter(Boolean)
+      ),
+    ],
+    [endpoints]
+  )
+  const model =
+    models.length && !models.includes(selectedModel) ? models[0] : selectedModel
   const [maxTokens, setMaxTokens] = useState('256')
   const [message, setMessage] = useState('Hi')
   const [testing, setTesting] = useState<number | 'all' | null>(null)
   const [results, setResults] = useState<Record<string, KeyResult>>({})
+  const [now, setNow] = useState(() => Date.now())
+  const hasActiveCooldown = useMemo(() => {
+    const storedById = new Map(
+      (stored.data?.items || []).map((ep) => [ep.id, ep.api_key_entries])
+    )
+    return endpoints.some(
+      (item) =>
+        activeKeyCooldowns(
+          (item.storedId ? storedById.get(item.storedId) : undefined) ??
+            item.keyEntries,
+          now
+        ).length > 0
+    )
+  }, [endpoints, now, stored.data])
+  useEffect(() => {
+    if (!hasActiveCooldown) return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [hasActiveCooldown])
   useEffect(() => {
     if (loaded || !stored.data) return
     const rows = (stored.data.items || []).map(draftFromStored)
-    for (const kind of ['anthropic', 'openai'] as const) {
+    for (const kind of ['anthropic', 'openai', 'gemini'] as const) {
       if (!rows.some((item) => item.protocol === kind))
         rows.push(freshEndpoint(kind))
     }
@@ -86,21 +138,19 @@ export function AnthropicConsolePage() {
     setLoaded(true)
   }, [loaded, stored.data])
 
-  useEffect(() => {
-    const activeModels = endpoints
-      .filter((e) => (e.protocol || 'anthropic') === protocol)
-      .flatMap((e) => e.fetchedModels || [])
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const unique = [...new Set(activeModels)]
-    setModels(unique)
-    if (unique.length && (!model || !unique.includes(model))) {
-      setModel(unique[0])
-    }
-  }, [endpoints, protocol])
   function patchEndpoint(id: string, patch: Partial<EndpointDraft>) {
     setEndpoints((current) =>
-      current.map((item) => (item.id === id ? { ...item, ...patch } : item))
+      current.map((item) => {
+        if (item.id !== id) return item
+        const changedSource = (
+          ['baseUrl', 'authScheme', 'apiKey', 'proxyId'] as const
+        ).some((field) => field in patch && patch[field] !== item[field])
+        return {
+          ...item,
+          ...(changedSource ? { fetchedModels: undefined } : {}),
+          ...patch,
+        }
+      })
     )
   }
 
@@ -160,28 +210,13 @@ export function AnthropicConsolePage() {
           (item.apiKey.trim() || item.keyId)
       )
       if (!endpoint) throw new Error('先保存或填写一把密钥')
-      const targetProtocol = endpoint.protocol || protocol
-      const targetUrl =
-        endpoint.baseUrl.trim() || API_DEFAULTS[targetProtocol].baseUrl
-      const path = endpoint.storedId
-        ? `/api/panel/api-endpoints/${encodeURIComponent(endpoint.storedId)}/fetch-models`
-        : '/api/panel/api-endpoints/fetch-models'
-      return api<ModelList>(path, {
+      const request = endpointModelRequest(endpoint)
+      return api<ModelList>(request.path, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          apply: true,
-          kind: 'custom',
-          protocol: targetProtocol,
-          base_url: targetUrl,
-          api_key: endpoint.apiKey.trim(),
-          key_id: endpoint.apiKey.trim() ? '' : endpoint.keyId || '',
-          auth_scheme: endpoint.authScheme,
-          proxy_id: endpoint.proxyId === DIRECT ? '' : endpoint.proxyId,
-        }),
-      }).then((data) => ({ data, endpointId: endpoint.id }))
+        body: JSON.stringify(request.body),
+      }).then((data) => ({ data, endpoint, request }))
     },
-    onSuccess: ({ data, endpointId }) => {
+    onSuccess: ({ data, endpoint, request }) => {
       const seen: Record<string, true> = {}
       const ids: string[] = []
       for (const item of data.models || []) {
@@ -190,27 +225,37 @@ export function AnthropicConsolePage() {
         seen[id] = true
         ids.push(id)
       }
-      setModels(ids)
-      if (ids.length) patchEndpoint(endpointId, { fetchedModels: ids })
-      if (!ids.includes(model) && ids[0]) setModel(ids[0])
+      setEndpoints((current) =>
+        current.map((row) => {
+          if (
+            row.id !== endpoint.id ||
+            JSON.stringify(endpointModelRequest(row)) !==
+              JSON.stringify(request)
+          )
+            return row
+          return request.apply
+            ? {
+                ...row,
+                savedModels: (data.item?.models || []).map(
+                  (item) => item.alias || item.name
+                ),
+                fetchedModels: undefined,
+              }
+            : { ...row, fetchedModels: ids }
+        })
+      )
       if (!ids.length) toast.error('上游没有返回模型')
-      else toast.success(`获取到 ${ids.length} 个模型`)
-      qc.invalidateQueries({
-        queryKey: apiEndpointsQueryOptions().queryKey,
-      })
+      else if (request.apply) toast.success(`已保存 ${ids.length} 个上游模型`)
+      else toast.success(`获取到 ${ids.length} 个模型，保存渠道后生效`)
+      if (request.apply)
+        qc.invalidateQueries({ queryKey: apiEndpointsQueryOptions().queryKey })
     },
     onError: (error: Error) => toast.error(error.message),
   })
   const save = useMutation({
     mutationFn: async (item: EndpointDraft) => {
       const request = endpointSaveRequest(item, model)
-      return api<{
-        item?: {
-          id?: string
-          api_key_entries?: { id?: string }[]
-          models?: { name: string; alias: string }[]
-        }
-      }>(request.path, {
+      return api<{ item?: ApiEndpoint }>(request.path, {
         method: request.method,
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(request.body),
@@ -219,6 +264,9 @@ export function AnthropicConsolePage() {
     onSuccess: async (data, item) => {
       const saved = data.item
       if (saved?.id) {
+        const savedBodyPolicy = asBodyPolicy(
+          saved.body_policy ?? item.bodyPolicy
+        )
         setEndpoints((current) =>
           current.map((row) =>
             row.id === item.id
@@ -226,24 +274,30 @@ export function AnthropicConsolePage() {
                   ...row,
                   storedId: saved.id,
                   keyId: saved.api_key_entries?.[0]?.id || row.keyId,
+                  keyEntries:
+                    saved.api_key_entries as EndpointDraft['keyEntries'],
                   apiKey: '',
-                  fetchedModels: (saved.models || [])
-                    .map((m) => m.alias || m.name)
-                    .filter(Boolean).length
-                    ? (saved.models || [])
-                        .map((m) => String(m.alias || m.name).trim())
-                        .filter(Boolean)
-                    : item.fetchedModels,
+                  fetchedModels: undefined,
+                  bodyPolicy: savedBodyPolicy,
+                  savedModels: (saved.models || []).map(
+                    (m) => m.alias || m.name
+                  ),
                   stored: {
                     protocol: item.protocol,
                     riskReviewEnabled: item.riskReviewEnabled === true,
+                    bodyPolicy: savedBodyPolicy,
                     baseUrl: item.baseUrl.trim() || defaultUrl,
                     authScheme: item.authScheme,
+                    headers: row.stored?.headers,
                     proxyId: item.proxyId,
                   },
                 }
               : row
           )
+        )
+        qc.setQueryData<ApiEndpointsPayload>(
+          apiEndpointsQueryOptions().queryKey,
+          (prev) => patchCachedApiEndpoint(prev, saved)
         )
       }
       toast.success('已接入 API 密钥路径')
@@ -254,15 +308,84 @@ export function AnthropicConsolePage() {
     onError: (error: Error) => toast.error(error.message),
   })
 
+  const saveBodyPolicy = useMutation({
+    mutationFn: async (vars: {
+      id: string
+      storedId: string
+      next: BodyPolicy
+      prev: BodyPolicy
+    }) => {
+      const request = endpointBodyPolicyRequest(vars.storedId, vars.next)
+      return api<{ item?: ApiEndpoint }>(request.path, {
+        method: request.method,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(request.body),
+      })
+    },
+    onSuccess: async (data, vars) => {
+      const persisted = asBodyPolicy(data.item?.body_policy ?? vars.next)
+      setEndpoints((current) =>
+        current.map((row) =>
+          row.id === vars.id
+            ? {
+                ...row,
+                bodyPolicy: persisted,
+                stored: row.stored
+                  ? { ...row.stored, bodyPolicy: persisted }
+                  : row.stored,
+              }
+            : row
+        )
+      )
+      qc.setQueryData<ApiEndpointsPayload>(
+        apiEndpointsQueryOptions().queryKey,
+        (prev) =>
+          data.item
+            ? patchCachedApiEndpoint(prev, data.item)
+            : prev
+              ? {
+                  ...prev,
+                  items: prev.items?.map((entry) =>
+                    entry.id === vars.storedId
+                      ? { ...entry, body_policy: persisted }
+                      : entry
+                  ),
+                }
+              : prev
+      )
+      toast.success(
+        persisted === 'caller'
+          ? '已开启转发调用方原始正文'
+          : '已关闭转发原始正文，改用项目人设注入'
+      )
+      await qc.invalidateQueries({
+        queryKey: apiEndpointsQueryOptions().queryKey,
+      })
+    },
+    onError: (error: Error, vars) => {
+      setEndpoints((current) =>
+        current.map((row) =>
+          row.id === vars.id && asBodyPolicy(row.bodyPolicy) === vars.next
+            ? { ...row, bodyPolicy: vars.prev }
+            : row
+        )
+      )
+      toast.error(error.message)
+    },
+  })
+
   return (
-    <PageHeader title={VIEW_TITLES.api}>
+    <PageHeader
+      title={VIEW_TITLES.api}
+      description='配置上游 API 渠道。客户端密钥、调用日志和风险策略分别在密钥、日志和风险审计页。'
+    >
       <div className='mx-auto grid max-w-5xl gap-6'>
         <div
           className='flex flex-wrap gap-2'
           role='group'
           aria-label='API 协议'
         >
-          {(['anthropic', 'openai'] as const).map((kind) => (
+          {(['anthropic', 'openai', 'gemini'] as const).map((kind) => (
             <Button
               key={kind}
               variant={protocol === kind ? 'secondary' : 'outline'}
@@ -273,17 +396,12 @@ export function AnthropicConsolePage() {
               onClick={() => {
                 setProtocol(kind)
                 setModel('')
-                setModels([])
               }}
             >
               {kind}
             </Button>
           ))}
         </div>
-        <p className='text-sm text-muted-foreground'>
-          保存地址、密钥及模型后，渠道选择 API 的密钥会从这里调用，不使用 OAuth
-          虚拟机。
-        </p>
         <div>
           <div className='mb-2 hidden grid-cols-[minmax(10rem,1.1fr)_8rem_minmax(0,1.4fr)_8rem_auto] gap-2 px-1 text-xs text-muted-foreground @2xl/content:grid'>
             <span>地址</span>
@@ -296,6 +414,15 @@ export function AnthropicConsolePage() {
             {endpoints.map((item, index) => {
               const result = results[item.id]
               const custom = item.baseUrl.trim() !== defaultUrl
+              const storedEndpoint = item.storedId
+                ? (stored.data?.items || []).find(
+                    (ep) => ep.id === item.storedId
+                  )
+                : undefined
+              const cooldowns = activeKeyCooldowns(
+                storedEndpoint?.api_key_entries ?? item.keyEntries,
+                now
+              )
               return (
                 <div key={item.id} className='px-2 py-2'>
                   <div className='grid items-center gap-2 @2xl/content:grid-cols-[minmax(10rem,1.1fr)_8rem_minmax(0,1.4fr)_8rem_auto]'>
@@ -326,6 +453,11 @@ export function AnthropicConsolePage() {
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
+                        {protocol === 'gemini' ? (
+                          <SelectItem value='x_goog_api_key'>
+                            x-goog-api-key
+                          </SelectItem>
+                        ) : null}
                         <SelectItem value='x_api_key'>x-api-key</SelectItem>
                         <SelectItem value='authorization_bearer'>
                           Bearer
@@ -339,7 +471,13 @@ export function AnthropicConsolePage() {
                       onChange={(event) =>
                         patchEndpoint(item.id, { apiKey: event.target.value })
                       }
-                      placeholder={protocol === 'openai' ? 'sk-…' : 'sk-ant-…'}
+                      placeholder={
+                        protocol === 'gemini'
+                          ? 'AIza… / sk-vm-…'
+                          : protocol === 'openai'
+                            ? 'sk-…'
+                            : 'sk-ant-…'
+                      }
                       aria-label={`密钥 ${index + 1}`}
                     />
                     <Popover
@@ -419,7 +557,9 @@ export function AnthropicConsolePage() {
                         type='button'
                         variant='outline'
                         disabled={
-                          save.isPending || (!item.apiKey.trim() && !item.keyId)
+                          save.isPending ||
+                          fetchModels.isPending ||
+                          (!item.apiKey.trim() && !item.keyId)
                         }
                         onClick={() => save.mutate(item)}
                       >
@@ -446,6 +586,23 @@ export function AnthropicConsolePage() {
                       </Button>
                     </div>
                   </div>
+                  {cooldowns.length ? (
+                    <div
+                      className='mt-2 flex flex-wrap gap-1.5 px-1'
+                      data-testid='api-key-cooldowns'
+                    >
+                      {cooldowns.map((cool, idx) => (
+                        <Badge
+                          key={cool.keyId || `${item.id}-cool-${idx}`}
+                          variant='outline'
+                          className='border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                          title={new Date(cool.untilMs).toISOString()}
+                        >
+                          {cool.label}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
                   {protocol === 'anthropic' ? (
                     <div className='mt-3 flex items-start gap-3 px-1 pb-1'>
                       <Switch
@@ -473,6 +630,55 @@ export function AnthropicConsolePage() {
                             风险审计
                           </a>
                           中启用的规则与决策模型审查，通过后再调用此端点；不影响本页连通性测试。
+                        </p>
+                      </div>
+                    </div>
+                  ) : null}
+                  {protocol === 'anthropic' ? (
+                    <div className='mt-3 flex items-start gap-3 px-1 pb-1'>
+                      <Switch
+                        id={`body-policy-${item.id}`}
+                        aria-describedby={`body-policy-help-${item.id}`}
+                        checked={asBodyPolicy(item.bodyPolicy) === 'caller'}
+                        disabled={
+                          save.isPending ||
+                          (saveBodyPolicy.isPending &&
+                            saveBodyPolicy.variables?.id === item.id)
+                        }
+                        onCheckedChange={(checked) => {
+                          const next: BodyPolicy = checked
+                            ? 'caller'
+                            : 'persona'
+                          const prev = asBodyPolicy(item.bodyPolicy)
+                          patchEndpoint(item.id, { bodyPolicy: next })
+                          if (item.storedId) {
+                            saveBodyPolicy.mutate({
+                              id: item.id,
+                              storedId: item.storedId,
+                              next,
+                              prev,
+                            })
+                          }
+                        }}
+                      />
+                      <div className='grid gap-1 text-sm'>
+                        <label htmlFor={`body-policy-${item.id}`}>
+                          转发调用方原始正文
+                        </label>
+                        <p
+                          id={`body-policy-help-${item.id}`}
+                          className='text-xs text-muted-foreground'
+                        >
+                          默认开启，已保存地址点击切换即保存（新地址随保存生效）。开启时直接转发调用方原始正文，保留自带的
+                          system、计费标记与工具身份；关闭时按
+                          <a
+                            href='#/settings/protocol'
+                            className='underline underline-offset-4'
+                          >
+                            协议
+                          </a>
+                          里配置的人设与 system
+                          注入改写请求。只影响人设注入，不改变风控、配额、模型映射与预算下限。
                         </p>
                       </div>
                     </div>

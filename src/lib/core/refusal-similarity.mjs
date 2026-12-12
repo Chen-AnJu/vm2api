@@ -9,6 +9,8 @@
  * with a small edit stays above the line; a different ask does not.
  */
 import { normalizeText } from './distill-detect.mjs'
+import { computeMessageIdentity } from '../protocol/cache-prefix.mjs'
+import { contextMessageIdentity } from '../protocol/request-body-context.mjs'
 
 export const REFUSAL_SIMILARITY = 0.9
 /** Below this, shingle overlap is noise. Exact fingerprint still applies. */
@@ -22,7 +24,13 @@ function isToolPayload(block) {
   if (!block || typeof block !== 'object' || Array.isArray(block)) return false
   const type = String(block.type || '')
   if (!type) return false
-  return type === 'tool_result' || type === 'function_call_output' || type.endsWith('_tool_result')
+  return (
+    type === 'tool_use' ||
+    type === 'tool_result' ||
+    type === 'reasoning' ||
+    type === 'thinking' ||
+    /(?:^|_)(?:tool_use|tool_result|call|call_output)$/.test(type)
+  )
 }
 
 function contentToText(content, includeToolResults = true) {
@@ -65,18 +73,105 @@ function responsesInputTexts(input, includeToolResults = true) {
   return out
 }
 
-function userTexts(body, includeToolResults = true) {
+function messageIdentity(message, ctx = null) {
+  if (!ctx) return computeMessageIdentity(message)
+  return contextMessageIdentity(ctx, message, computeMessageIdentity)
+}
+
+const FORGED_GEMINI_SIGNATURES = new Set(['context_engineering_is_the_way_to_go', 'skip_thought_signature_validator'])
+
+function geminiPartText(part, includeToolResults = true) {
+  if (typeof part === 'string') return part
+  if (Array.isArray(part))
+    return part
+      .map((item) => geminiPartText(item, includeToolResults))
+      .filter(Boolean)
+      .join('\n')
+  if (!part || typeof part !== 'object') return ''
+  if (
+    !includeToolResults &&
+    (part.functionCall || part.function_call || part.functionResponse || part.function_response)
+  ) {
+    return ''
+  }
+  if (typeof part.text === 'string') return part.text
+  if (Array.isArray(part.parts)) return geminiPartText(part.parts, includeToolResults)
+  return ''
+}
+
+function geminiHasForgedSignature(item) {
+  if (!item || typeof item !== 'object' || !Array.isArray(item.parts)) return false
+  return item.parts.some((part) => {
+    if (!part || typeof part !== 'object') return false
+    const sig =
+      typeof part.thoughtSignature === 'string'
+        ? part.thoughtSignature.trim()
+        : typeof part.thought_signature === 'string'
+          ? part.thought_signature.trim()
+          : ''
+    return Boolean(sig && FORGED_GEMINI_SIGNATURES.has(sig.toLowerCase()))
+  })
+}
+
+function geminiContentTexts(body, includeToolResults = true) {
+  const target =
+    body && typeof body === 'object'
+      ? body.contents !== undefined
+        ? body
+        : body.request && typeof body.request === 'object' && body.request.contents !== undefined
+          ? body.request
+          : null
+      : null
+  if (!target) return []
+  if (typeof target.contents === 'string') return target.contents ? [target.contents] : []
+  if (!Array.isArray(target.contents)) return []
+  const out = []
+  for (let i = 0; i < target.contents.length; i += 1) {
+    const item = target.contents[i]
+    if (typeof item === 'string') {
+      if (item) out.push(item)
+      continue
+    }
+    if (!item || typeof item !== 'object') continue
+    const role = typeof item.role === 'string' ? item.role.trim().toLowerCase() : ''
+    if (role === 'system' || role === 'developer') continue
+    if (role === 'model' || role === 'assistant') {
+      const isTrailing = i === target.contents.length - 1
+      if (!isTrailing && !geminiHasForgedSignature(item)) continue
+    }
+    const text = geminiPartText(item.parts !== undefined ? item.parts : item, includeToolResults)
+    if (text) out.push(text)
+  }
+  return out
+}
+
+function userTexts(body, includeToolResults = true, { startIndex = 0, ctx = null } = {}) {
   if (!body || typeof body !== 'object') return []
   const out = []
   const messages = Array.isArray(body.messages) ? body.messages : []
-  for (const message of messages) {
+  for (let i = Math.max(0, startIndex); i < messages.length; i++) {
+    const message = messages[i]
     if (message?.role === 'user') {
       const text = contentToText(message.content, includeToolResults)
       if (text) out.push(text)
     }
   }
-  out.push(...responsesInputTexts(body.input, includeToolResults))
+  if (startIndex === 0) {
+    out.push(...responsesInputTexts(body.input, includeToolResults))
+    out.push(...geminiContentTexts(body, includeToolResults))
+  }
   return out
+}
+
+export function historyPrefixIntact(body, interceptSession, ctx = null) {
+  const ids = interceptSession?.messageIds
+  if (!Array.isArray(ids) || !ids.length) return false
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  if (messages.length < ids.length) return false
+  for (let i = 0; i < ids.length; i++) {
+    if (messageIdentity(messages[i], ctx) !== ids[i]) return false
+  }
+  return true
 }
 /** Raw user turns, tool payloads omitted, repeats dropped. Not normalized. */
 export function refusalAskTurns(inbound, body = inbound) {
@@ -100,13 +195,19 @@ export function refusalAskTurns(inbound, body = inbound) {
  * `clean` drops closed reminders and `# Environment` before comparison.
  * The current ask is repeated at the end so a long history cannot hide it.
  */
-export function refusalUserDocument(inbound, body = inbound, options = {}) {
+function collectRefusalUserParts(inbound, body = inbound, options = {}) {
   const includeToolResults = options.includeToolResults !== false
   const clean = typeof options.clean === 'function' ? options.clean : null
-  const seen = new Set()
-  const parts = []
-  for (const src of [inbound, body]) {
-    for (const raw of userTexts(src, includeToolResults)) {
+  const ctx = options.ctx || null
+  const intercept = options.interceptSession
+  const seen = new Set(intercept?.seen || [])
+  const intact = Boolean(intercept?.parts?.length && historyPrefixIntact(body, intercept, ctx))
+  const parts = intact ? [...intercept.parts] : []
+  const startIndexes = intact ? [intercept.messageIds.length, intercept.messageIds.length] : [0, 0]
+  if (!parts.length) seen.clear()
+  for (let s = 0; s < 2; s++) {
+    const src = s === 0 ? inbound : body
+    for (const raw of userTexts(src, includeToolResults, { startIndex: startIndexes[s], ctx })) {
       const text = clean ? clean(raw) : raw
       const norm = normalizeText(text)
       if (!norm || seen.has(norm)) continue
@@ -115,7 +216,22 @@ export function refusalUserDocument(inbound, body = inbound, options = {}) {
     }
   }
   if (clean && parts.length > 1) parts.push(parts[parts.length - 1])
-  return parts.join('\n')
+  return { parts, seen: [...seen] }
+}
+
+export function refusalUserDocument(inbound, body = inbound, options = {}) {
+  return collectRefusalUserParts(inbound, body, options).parts.join('\n')
+}
+
+export function refusalUserDocumentCache(inbound, body = inbound, options = {}) {
+  const collected = collectRefusalUserParts(inbound, body, options)
+  return {
+    messageIds: (Array.isArray(body?.messages) ? body.messages : []).map((message) =>
+      messageIdentity(message, options.ctx),
+    ),
+    parts: collected.parts,
+    seen: collected.seen,
+  }
 }
 
 function fnv1a(text) {

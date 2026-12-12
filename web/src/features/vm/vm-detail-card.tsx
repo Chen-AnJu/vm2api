@@ -13,10 +13,22 @@ import {
   Undo2,
   UserRoundPlus,
 } from 'lucide-react'
-import { credTypeLabel, credTypeOf } from '@/lib/cred-type'
+import {
+  credentialRegistrationOf,
+  credTypeLabel,
+  credTypeOf,
+} from '@/lib/cred-type'
 import { fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
+import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
-import { compactEmail, isCodexVm, slotNameLabel } from '@/lib/vm-kind'
+import {
+  isAutoSlotName,
+  isCodexVm,
+  slotCodeOf,
+  slotCustomName,
+  slotNameLabel,
+  slotRawEmail,
+} from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -25,8 +37,10 @@ import {
   restrictionCopy,
   seatTitle,
   vmRunning,
+  vmRequestingCount,
 } from '@/lib/vm-status'
 import { fmtHitPct, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -45,7 +59,9 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { usersQueryOptions } from '@/features/users/queries'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
+import { CredentialLifecycleStrip } from '@/features/vm/credential-lifecycle-panel'
 import { Field } from '@/features/vm/detail-section-primitives'
 import { NodeChip } from '@/features/vm/node-chip'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
@@ -85,9 +101,11 @@ function Section({
 
 function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   const actions = useVmActions()
+  const now = useNow(60_000)
   const me = useQuery(meQueryOptions())
   const admin = me.data?.role === 'admin'
   const perms = useVmPerms()
+  const subExpiry = resolveSubscriptionExpiry(vm, now)
   const users = useQuery({
     ...usersQueryOptions(),
     enabled: admin,
@@ -100,7 +118,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   const tier = claudeTier(vm)
   const blocked = refreshBlockedReason(vm)
   const restricted = restrictionTitle(vm)
-  const inflight = Number(vm.inflight) || 0
+  const requesting = vmRequestingCount(vm)
   const queued = Number(vm.queue_depth) || 0
   return (
     <>
@@ -114,7 +132,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         ) : null}
         <span className='text-xs text-muted-foreground'>
           {vmRunning(vm) ? '运行' : '停止'}
-          {inflight > 0 ? ` · 在飞 ${inflight}` : ''}
+          {requesting > 0 ? ` · 请求中 ${requesting}` : ''}
         </span>
         {vm.seats_max != null ? (
           <span
@@ -124,7 +142,9 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             )}
             title={seatTitle(vm)}
           >
-            席位 {Number(vm.seats_used) || 0}/{vm.seats_max}
+            {vm.gemini ? '在途' : '执行位'}{' '}
+            {vm.gemini ? (vm.seats_used ?? '—') : Number(vm.seats_used) || 0}/
+            {vm.seats_max}
             {queued > 0 ? ` · 排队 ${queued}` : ''}
           </span>
         ) : null}
@@ -134,6 +154,15 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         </div>
       </div>
       <p className='text-xs text-muted-foreground'>{restrictionCopy(vm)}</p>
+      {vm.auto_stop?.state === 'pending' ||
+      vm.auto_stop?.state === 'completed' ? (
+        <AutoStopBadge
+          vmId={vm.id}
+          isGemini={Boolean(vm.gemini)}
+          autoStop={vm.auto_stop}
+          canCancel={Boolean(perms.power || perms.admin)}
+        />
+      ) : null}
 
       <section className='min-w-0 rounded-lg border px-3 py-2.5'>
         <VmUsagePanel vm={vm} accounts={accounts} />
@@ -143,7 +172,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
       <VmMemoryBlock vm={vm} />
 
       <div className='grid gap-2 sm:grid-cols-2'>
-        <Section title='今日'>
+        <Section title='今日 · 北京时间'>
           <div className='flex items-baseline justify-between'>
             <span className='text-lg leading-tight font-semibold tabular-nums'>
               {fmtUsd(today.today, 2)}
@@ -158,7 +187,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             {fmtHitPct(today.hit)}
           </div>
         </Section>
-        <Section title='7D 请求'>
+        <Section title='7 天窗口请求'>
           <div className='flex items-baseline justify-between'>
             <span className='text-lg leading-tight font-semibold tabular-nums'>
               {fmtNum(week.known ? week.success + week.fail : week.req)}
@@ -174,7 +203,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             </span>
           </div>
           <div className='mt-1 text-[11px] text-muted-foreground'>
-            7D 窗口 · 成功 / 失败
+            7 天窗口 · 成功 / 失败
           </div>
         </Section>
       </div>
@@ -187,23 +216,61 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                 '-'
               ) : (
                 <span className='flex flex-wrap items-center gap-1.5'>
-                  <CredLaneChip vm={vm} />
+                  <CredLaneChip endpoint={credentialRegistrationOf(vm)} />
                   <span className='text-xs text-muted-foreground'>
-                    凭证 {credTypeLabel(credType)}
+                    凭证{' '}
+                    {credType === 'apikey'
+                      ? 'API Key'
+                      : credTypeLabel(credType)}
                   </span>
                   {codex ? <OpenaiPlanBadge vm={vm} /> : null}
                 </span>
               )}
             </Field>
             <Field label='邮箱' compact>
-              <span className='text-xs' title={String(vm.email || '')}>
-                {vm.email ? compactEmail(String(vm.email), 30) : '-'}
+              {/* 详情面管理员审阅用：完整展示，不做脱敏 */}
+              <span className='text-xs break-all'>
+                {slotRawEmail(vm) || '-'}
               </span>
             </Field>
             <Field label='过期' compact>
               <StatusMark tone={credExpiry(vm)} variant='pill' />{' '}
               <span className='text-xs text-muted-foreground'>
                 {fmtExpiresAt(vm.expires_at)}
+              </span>
+            </Field>
+            <Field label='订阅到期' compact>
+              <span className='flex flex-wrap items-center gap-1.5 text-xs'>
+                <span
+                  className={cn(
+                    subExpiry?.tone === 'bad' &&
+                      'text-[color:var(--status-bad)]',
+                    subExpiry?.tone === 'warn' &&
+                      'text-[color:var(--status-warn)]',
+                    subExpiry?.tone === 'caution' &&
+                      'text-[color:var(--status-caution)]',
+                    !subExpiry && 'text-muted-foreground'
+                  )}
+                  title={subExpiry?.title}
+                >
+                  {subExpiry ? subExpiry.detailText : '—'}
+                </span>
+                {subExpiry ? (
+                  <span className='rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground'>
+                    {subExpiry.source === 'manual' ? '手工' : '凭证'}
+                  </span>
+                ) : null}
+                {admin && actions.openSubscriptionExpiry ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='ghost'
+                    className='h-5 px-1.5 text-[11px] text-primary'
+                    onClick={() => actions.openSubscriptionExpiry?.(vm)}
+                  >
+                    {subExpiry ? '修改' : '设置'}
+                  </Button>
+                ) : null}
               </span>
             </Field>
             <Field label='令牌' compact>
@@ -213,11 +280,25 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
               </span>
             </Field>
           </div>
+          <CredentialLifecycleStrip
+            lifecycle={vm.credential_lifecycle}
+            className='mt-2'
+          />
         </Section>
-        <Section title='槽位'>
+        <Section title='实例'>
           <div className='divide-y'>
+            {slotCodeOf(vm) ? (
+              <Field label='编号' compact>
+                <span className='font-mono text-xs'>{slotCodeOf(vm)}</span>
+              </Field>
+            ) : null}
             <Field label='名称' compact>
-              <span className='text-xs'>{slotNameLabel(vm)}</span>
+              <span className='text-xs'>
+                {slotCustomName(vm) ||
+                  (slotRawEmail(vm) && isAutoSlotName(vm.name)
+                    ? '—'
+                    : slotNameLabel(vm))}
+              </span>
             </Field>
             <Field label='ID' compact>
               <span className='font-mono text-xs'>{vm.id}</span>
@@ -247,7 +328,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             variant='outline'
             onClick={() => actions.openTest(vm)}
           >
-            <Play /> 测试链接
+            <Play /> 连通性测试
           </Button>
         ) : null}
         <Button
@@ -316,7 +397,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   )
 }
 
-/** 点击槽位弹出的详情卡：身份、状态、用量窗口、账号信息与常用操作。 */
+/** 点击实例弹出的详情卡：身份、状态、用量窗口、账号信息与常用操作。 */
 export function VmDetailCard({
   vm,
   accounts,
@@ -341,11 +422,11 @@ export function VmDetailCard({
       >
         <DialogHeader>
           <DialogTitle className='flex min-w-0 items-center gap-1.5 text-base'>
-            {vm ? <SlotIdentity vm={vm} compact /> : '槽位详情'}
+            {vm ? <SlotIdentity vm={vm} compact showSlotCode /> : '实例详情'}
             {vm ? <RuntimeChip vm={vm} /> : null}
             {vm ? <NodeChip nodeId={vm.node_id} /> : null}
           </DialogTitle>
-          <DialogDescription className='sr-only'>槽位详情</DialogDescription>
+          <DialogDescription className='sr-only'>实例详情</DialogDescription>
         </DialogHeader>
         <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>
           <div className='space-y-2.5 pb-1'>

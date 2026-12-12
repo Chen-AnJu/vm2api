@@ -13,12 +13,17 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dofastted/kin-gateway/worker/internal/config"
 	"github.com/dofastted/kin-gateway/worker/internal/credential"
 	kinoauth "github.com/dofastted/kin-gateway/worker/internal/oauth"
 	"github.com/dofastted/kin-gateway/worker/internal/upstream"
 )
+
+// guardProbeOp lets the control plane ask a node's worker whether it keeps the refresh attempt
+// journal, without a config, a credential or the network. Workers without it reject the operation.
+const guardProbeOp = "guard-probe"
 
 const (
 	requestTimeout       = 30 * time.Second
@@ -59,6 +64,15 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 		return writeAndReturn(stdout, errorEnvelope(0, "invalid_arguments", err.Error()), 2)
 	}
 
+	if op == guardProbeOp {
+		return writeAndReturn(stdout, responseEnvelope{
+			OK:      true,
+			Status:  http.StatusOK,
+			Body:    map[string]any{"attempt_guard": true},
+			Headers: map[string]string{},
+		}, 0)
+	}
+
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		code := "config_failed"
@@ -68,23 +82,29 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 		return writeAndReturn(stdout, errorEnvelope(0, code, errorMessage(code)), 0)
 	}
 
+	// Cookie import's browser stage: Chrome-transport organizations + authorize,
+	// before any credential or token client exists.
+	if op == "session-code" {
+		return runSessionCode(cfg, stdin, stdout)
+	}
+
 	httpClient, err := oauthHTTPClient(cfg)
 	if err != nil {
 		code := classifyError(err)
 		return writeAndReturn(stdout, errorEnvelope(0, code, errorMessage(code)), 0)
 	}
 	store := credential.NewStore(cfg.CredentialPath)
-	refresher := &kinoauth.Refresher{
-		Store:     store,
-		Client:    httpClient,
-		TokenURL:  cfg.OAuthTokenURL,
-		Skew:      cfg.RefreshSkew,
-		OnAttempt: func(attempt kinoauth.Attempt) { _ = json.NewEncoder(stdout).Encode(attempt) },
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
 
 	if op == "refresh" {
+		refresher := &kinoauth.Refresher{
+			Store:     store,
+			Client:    httpClient,
+			TokenURL:  cfg.OAuthTokenURL,
+			Skew:      cfg.RefreshSkew,
+			OnAttempt: func(attempt kinoauth.Attempt) { _ = json.NewEncoder(stdout).Encode(attempt) },
+		}
 		result, err := refresher.Ensure(ctx, force)
 		if err != nil {
 			return writeAndReturn(stdout, errorEnvelope(refreshErrorStatus(err), classifyError(err), errorMessage(classifyError(err))), 0)
@@ -106,10 +126,12 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 	if err != nil {
 		return writeAndReturn(stdout, errorEnvelope(0, "config_failed", errorMessage("config_failed")), 0)
 	}
+	// Non-refresh operations are strictly read-only on credentials.json: the panel
+	// orchestrates refresh explicitly before probing so tokens never rotate silently.
 	client := &upstream.Client{
 		HTTP:          httpClient,
 		Store:         store,
-		Refresher:     refresher,
+		Refresher:     nil,
 		AnthropicBase: baseURL,
 	}
 	headers := requestHeaders(cfg, op)
@@ -165,25 +187,36 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 }
 
 func parseArgs(args []string) (string, string, bool, bool) {
-	if len(args) == 0 {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return "", "", false, false
+	}
+	op := strings.TrimSpace(args[0])
+	if op == "" {
 		return "", "", false, false
 	}
 	fs := flag.NewFlagSet("oauth", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	configPath := fs.String("config", "", "path to worker JSON config")
 	force := fs.Bool("force", false, "force OAuth refresh")
+	// A handshake only. The attempt journal is NOT switched on by this flag: Refresher.ensureLocked
+	// consults it unconditionally, so a control plane that falls back to the flag-less call on a
+	// worker built with the journal is still protected. Accepting the flag is what tells the control
+	// plane this worker has the journal, because an older worker rejects it as invalid_arguments
+	// before touching any token. Do not turn the journal into something this flag enables.
+	_ = fs.Bool("attempt-guard", false, "handshake: this worker keeps the refresh attempt journal")
 	if err := fs.Parse(args[1:]); err != nil {
 		return "", "", false, false
 	}
-	if fs.NArg() != 0 || strings.TrimSpace(*configPath) == "" {
+	trimmedCfg := strings.TrimSpace(*configPath)
+	if fs.NArg() != 0 || (op != guardProbeOp && trimmedCfg == "") {
 		return "", "", false, false
 	}
-	return args[0], *configPath, *force, true
+	return op, trimmedCfg, *force, true
 }
 
 func validateOperation(op string) error {
 	switch op {
-	case "refresh", "usage", "profile", "models", "count-tokens", "reset-status", "reset-redeem":
+	case "refresh", "usage", "profile", "models", "count-tokens", "reset-status", "reset-redeem", "session-code", guardProbeOp:
 		return nil
 	default:
 		return fmt.Errorf("unknown oauth operation %q", op)
@@ -191,10 +224,10 @@ func validateOperation(op string) error {
 }
 
 func oauthHTTPClient(cfg config.Config) (*http.Client, error) {
-	if cfg.EgressMode == "transparent" {
-		return upstream.NewTransparentOAuthHTTPClient(requestTimeout)
+	if strings.TrimSpace(cfg.EgressMode) == "transparent" {
+		return upstream.NewTransparentAnthropicOAuthHTTPClient(requestTimeout)
 	}
-	return upstream.NewOAuthHTTPClient(cfg.ProxyURL, cfg.ProxyRequired, requestTimeout)
+	return upstream.NewAnthropicOAuthHTTPClient(cfg.ProxyURL, cfg.ProxyRequired, requestTimeout)
 }
 
 func requestHeaders(cfg config.Config, op string) map[string]string {
@@ -213,13 +246,13 @@ func userAgent(cfg config.Config) string {
 	if version := strings.TrimSpace(cfg.CLIVersion); version != "" {
 		return "claude-cli/" + version + " (external, cli)"
 	}
-	return "claude-cli/2.1.293 (external, cli)"
+	return "claude-cli/2.1.337 (external, cli)"
 }
 
 func claudeResetUserAgent(cfg config.Config) string {
 	version := strings.TrimSpace(cfg.CLIVersion)
 	if version == "" {
-		version = "2.1.293"
+		version = "2.1.337"
 	}
 	return "claude-cli/" + version + " (external, cli)"
 }
@@ -287,12 +320,14 @@ func writeUpstreamResponse(stdout io.Writer, response *upstream.Response) int {
 		return writeAndReturn(stdout, errorEnvelope(0, "upstream_transport_error", errorMessage("upstream_transport_error")), 0)
 	}
 	defer response.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes))
-	if err != nil {
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes+1))
+	if err != nil || len(raw) > maxBodyBytes {
 		return writeAndReturn(stdout, errorEnvelope(response.Status, "upstream_transport_error", errorMessage("upstream_transport_error")), 0)
 	}
 	var body any
+	isJSON := true
 	if err := json.Unmarshal(raw, &body); err != nil {
+		isJSON = false
 		body = map[string]any{
 			"error": map[string]string{
 				"code":    "non_json",
@@ -301,7 +336,7 @@ func writeUpstreamResponse(stdout io.Writer, response *upstream.Response) int {
 		}
 	}
 	return writeAndReturn(stdout, responseEnvelope{
-		OK:      response.Status >= 200 && response.Status < 300,
+		OK:      isJSON && response.Status >= 200 && response.Status < 300,
 		Status:  response.Status,
 		Body:    body,
 		Headers: safeHeaders(response.Header),
@@ -324,10 +359,41 @@ func safeHeaders(headers http.Header) map[string]string {
 }
 
 func firstBytes(raw []byte, limit int) string {
-	if len(raw) > limit {
-		raw = raw[:limit]
+	if limit <= 0 || len(raw) == 0 {
+		return ""
 	}
-	return string(raw)
+	if len(raw) > limit {
+		raw = trimIncompleteUTF8Tail(raw[:limit])
+	}
+	return strings.ToValidUTF8(string(raw), "\uFFFD")
+}
+
+func trimIncompleteUTF8Tail(b []byte) []byte {
+	for back := 1; back < utf8.UTFMax && back <= len(b); back++ {
+		lead := b[len(b)-back]
+		if lead < utf8.RuneSelf {
+			return b
+		}
+		if (lead & 0xC0) == 0x80 {
+			continue
+		}
+		var need int
+		switch {
+		case lead >= 0xC2 && lead <= 0xDF:
+			need = 2
+		case lead >= 0xE0 && lead <= 0xEF:
+			need = 3
+		case lead >= 0xF0 && lead <= 0xF4:
+			need = 4
+		default:
+			return b
+		}
+		if back < need && !utf8.FullRune(b[len(b)-back:]) {
+			return b[:len(b)-back]
+		}
+		return b
+	}
+	return b
 }
 
 func errorEnvelope(status int, code, message string) responseEnvelope {
@@ -350,14 +416,18 @@ func classifyError(err error) string {
 	}
 	var refreshErr *kinoauth.RefreshError
 	if errors.As(err, &refreshErr) {
-		if refreshErr.Code == "api_key_missing" {
+		switch refreshErr.Code {
+		case "api_key_missing":
 			return "credential_required"
+		case kinoauth.CodeOutcomeUnknown:
+			return kinoauth.CodeOutcomeUnknown
 		}
 		return "refresh_failed"
 	}
 	lower := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(lower, "proxy required"),
+		strings.Contains(lower, "proxy is required"),
 		strings.Contains(lower, "socks"):
 		return "proxy_required"
 	case strings.Contains(lower, "upstream transport"),
@@ -389,6 +459,8 @@ func errorMessage(code string) string {
 		return "slot SOCKS5 is required"
 	case "refresh_failed":
 		return "OAuth refresh failed"
+	case kinoauth.CodeOutcomeUnknown:
+		return "an earlier OAuth refresh has no recorded result; re-authorize the slot"
 	case "credential_required":
 		return "credential is required"
 	case "upstream_transport_error":

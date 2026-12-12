@@ -20,6 +20,18 @@ import {
   rollbackMigrationRuntime,
   finishMigration,
 } from './slot-migration-remote.mjs'
+import {
+  preflightLocalResize,
+  stopLocalSlot,
+  preserveLocalContainer,
+  publishLocalResize,
+  verifyLocalResize,
+  rollbackLocalResize,
+  finishLocalResize,
+} from '../vm/slot-resize-local.mjs'
+
+/** Target id the panel sends for an in-place resize of a control-plane (no node_id) slot. */
+export const LOCAL_TARGET = 'local'
 
 const active = new Map()
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -49,8 +61,10 @@ export function slotMigrationJob(projectRoot, id) {
 
 export function migrationRequest(vm, body, routing) {
   if (!vm) throw migrationError('vm_not_found', '槽位不存在', 404)
-  if (!vm.node_id || runtimeKind(vm) !== 'kvm' || isCodexVm(vm) || resolveKernelDataplane(vm, routing) === 'crag')
-    throw migrationError('migration_unsupported', '首版仅支持远程 Linux 节点上的 Claude KVM 槽（不含 crag）')
+  if (runtimeKind(vm) !== 'kvm' || isCodexVm(vm)) throw migrationError('migration_unsupported', '仅支持 Claude KVM 槽')
+  // Remote moves still exclude CRAG; a control-plane slot can only be resized in place (CRAG included).
+  if (vm.node_id && resolveKernelDataplane(vm, routing) === 'crag')
+    throw migrationError('migration_unsupported', '远程节点上的 crag 槽暂不支持迁移')
   if (vm.status !== 'running') throw migrationError('migration_not_running', '请先确认原槽已正常运行')
   if (migrationActive(vm) || vm.schedule_hold)
     throw migrationError('migration_busy', '槽位正在迁移或维护中，请先完成原任务')
@@ -59,26 +73,86 @@ export function migrationRequest(vm, body, routing) {
   const targetNodeId = body.target_node_id
   if (typeof targetNodeId !== 'string' || !/^[a-z0-9-]{1,64}$/.test(targetNodeId))
     throw migrationError('migration_invalid', '请选择目标节点', 400)
+  if (!vm.node_id && targetNodeId !== LOCAL_TARGET)
+    throw migrationError('migration_unsupported', '主控本机的槽只支持原地扩容', 400)
+  if (vm.node_id && targetNodeId === LOCAL_TARGET) throw migrationError('migration_invalid', '远程槽请选择节点', 400)
   const current = slotMemory(vm, routing)
   const memory = body.memory ?? current
   if (!VM_MEMORY_OPTIONS.includes(memory) || parseMemoryBytes(memory) < parseMemoryBytes(current))
     throw migrationError('migration_invalid_memory', '只支持保留内存或扩容，不能缩容', 400)
-  if (targetNodeId === vm.node_id && memory === current)
+  if ((targetNodeId === vm.node_id || (!vm.node_id && targetNodeId === LOCAL_TARGET)) && memory === current)
     throw migrationError('migration_no_change', '请选择其他节点或更大的内存', 400)
   return { targetNodeId, memory }
 }
 
+/**
+ * Live runtime state (pid, sockets, container) belongs to the stopped instance, but the
+ * hypervisor kind does not: a KVM slot created through the panel only records it as
+ * runtime.type, so dropping it would boot the replacement as a Docker container.
+ */
+export function migratedRuntime(record) {
+  return { type: runtimeKind(record) }
+}
+
+function bootFailure(result) {
+  if (!result?.ok) {
+    const code = (result?.cause || result?.boot?.cause)?.code
+    const cause = code ? ` <- ${code}` : ''
+    return `${result?.code || 'start_failed'}${cause}`
+  }
+  return result.boot?.rust_ok === false ? 'rust_not_ready' : 'kernel_not_ready'
+}
+
+async function resolveAuthoritativeDrainSnapshot(rt) {
+  if (typeof rt?.fetchAuthoritativeLiveSnapshot === 'function') {
+    const auth = await Promise.resolve(rt.fetchAuthoritativeLiveSnapshot()).catch(() => null)
+    return auth?.ok && auth.snapshot ? auth.snapshot : null
+  }
+  if (typeof rt?.fetchLiveSnapshot === 'function') {
+    const snap = await Promise.resolve(rt.fetchLiveSnapshot({ force: true, allowStale: false })).catch(() => null)
+    return snap && snap.ok !== false && Array.isArray(snap.nodes) ? snap : null
+  }
+  return null
+}
+
 async function drain(scheduler, id, { wait = sleep, now = Date.now } = {}) {
-  if (!(scheduler?.vmInflight instanceof Map))
+  const hasTotalFn = typeof scheduler?.totalVmInflight === 'function'
+  const rt = scheduler?.schedulerRuntime || null
+  const hasRuntimeSnap = Boolean(
+    rt && (typeof rt.fetchAuthoritativeLiveSnapshot === 'function' || typeof rt.fetchLiveSnapshot === 'function'),
+  )
+  if (!hasTotalFn && !hasRuntimeSnap && !(scheduler?.vmInflight instanceof Map))
     throw migrationError('migration_drain_unavailable', '无法确认在途请求，未停止原槽')
   const deadline = now() + 120_000
   let quiet = 0
+  let lastSnapUnavailable = false
   do {
-    if ((Number(scheduler.vmInflight.get(id)) || 0) === 0) quiet++
-    else quiet = 0
+    if (hasRuntimeSnap) {
+      const authSnap = await resolveAuthoritativeDrainSnapshot(rt)
+      if (!authSnap) {
+        lastSnapUnavailable = true
+        quiet = 0
+      } else {
+        lastSnapUnavailable = false
+        const busyCount = hasTotalFn
+          ? Number(scheduler.totalVmInflight(id, authSnap)) || 0
+          : Number(scheduler.vmInflight?.get(id)) || 0
+        if (busyCount === 0) quiet++
+        else quiet = 0
+      }
+    } else {
+      const busyCount = hasTotalFn
+        ? Number(scheduler.totalVmInflight(id, null)) || 0
+        : Number(scheduler.vmInflight.get(id)) || 0
+      if (busyCount === 0) quiet++
+      else quiet = 0
+    }
     if (quiet >= 2) return
     await wait(3000)
   } while (now() < deadline)
+  if (lastSnapUnavailable) {
+    throw migrationError('migration_drain_unavailable', '无法从调度器确认在途请求，未停止原槽')
+  }
   throw migrationError('migration_slots_busy', '在途请求未排空，已放弃迁移')
 }
 
@@ -108,8 +182,20 @@ export function startSlotMigration(args) {
 }
 
 async function runMigration(args, job) {
-  const { projectRoot, id, body, routing, proxyPool, watchdog, poolScheduler, ops = {} } = args
-  const preflight = ops.preflight || preflightMigration
+  const {
+    projectRoot,
+    id,
+    body,
+    routing,
+    proxyPool,
+    watchdog,
+    poolScheduler,
+    bindSubscription = false,
+    afoBackendModeStore,
+    ops = {},
+  } = args
+  const local = !getVm(projectRoot, id)?.node_id
+  const preflight = ops.preflight || (local ? preflightLocalResize : preflightMigration)
   const power = ops.powerOn || powerOnSlot
   const wait = ops.wait || sleep
   let plan,
@@ -129,10 +215,12 @@ async function runMigration(args, job) {
       routing,
       fillTimezone: async () => {},
       by: 'migration',
-      runtimeOptions: { pinnedImageId: plan?.sourceInfo?.Image || null },
+      afoBackendModeStore,
+      // Stopping a host-scoped CRAG slot can release its seat; an administrator move must be able to take it back.
+      runtimeOptions: { pinnedImageId: plan?.sourceInfo?.Image || null, bindSubscription: bindSubscription === true },
     })
     if (!result.ok || result.boot?.rust_ok === false || result.boot?.kernel?.ok === false)
-      throw migrationError('migration_boot_failed', '槽位启动或内核就绪检查失败')
+      throw migrationError('migration_boot_failed', `槽位启动或内核就绪检查失败（${bootFailure(result)}）`)
   }
   try {
     const vm = getVm(projectRoot, id)
@@ -153,31 +241,39 @@ async function runMigration(args, job) {
       return { slot_migration: { ...job.public, rollback: original } }
     })
     held = true
-    await watchdog?.hold?.(id)
+    await watchdog?.hold?.(id, `migration:${job.public.id}`)
     await drain(poolScheduler, id, { wait, now: ops.now || Date.now })
     update({ phase: 'stopping' })
     // A persistent marker also excludes the slot from watchdog/revive after a process restart.
     patchVmRecord(projectRoot, id, { status: 'stopped' })
     touched = true
-    const stopped = await (ops.stop || stopRemoteSlot)(vm)
+    const stopped = await (ops.stop || (local ? stopLocalSlot : stopRemoteSlot))(vm)
     if (!stopped?.ok) throw migrationError('migration_stop_failed', '原节点关机失败')
-    await (ops.preserve || preserveMigrationContainer)(plan)
+    await (ops.preserve || (local ? (p) => preserveLocalContainer(p, { projectRoot }) : preserveMigrationContainer))(
+      plan,
+    )
     if (!plan.sameNode) {
       update({ phase: 'copying' })
       const receipt = await (ops.copy || copyMigrationTree)(plan)
       update({ copied_bytes: receipt.copied_bytes, checksum: receipt.sha256 })
     }
     update({ phase: 'switching' })
-    await (ops.publish || publishMigrationTree)(plan)
+    await (ops.publish || (local ? publishLocalResize : publishMigrationTree))(plan)
     patchVmRecord(projectRoot, id, (record) => ({
-      node_id: request.targetNodeId,
-      machine: { ...record.machine, memory: request.memory },
-      runtime: {},
+      node_id: local ? (record.node_id ?? null) : request.targetNodeId,
+      // Local: boot the replacement on the exact base image the slot ran (qcow overlay backing).
+      machine: {
+        ...record.machine,
+        memory: request.memory,
+        ...(local && plan?.sourceInfo?.Image ? { kvm_image_id: plan.sourceInfo.Image } : {}),
+      },
+      runtime: migratedRuntime(record),
     }))
     update({ phase: 'starting' })
     await boot()
     update({ phase: 'verifying' })
     await wait(3000)
+    if (local) await (ops.verifyLocal || verifyLocalResize)(plan)
     watchdog?.reset?.(id)
     const diagnosis = await (ops.diagnose || diagnoseSlotServices)(getVm(projectRoot, id), {
       projectRoot,
@@ -189,7 +285,7 @@ async function runMigration(args, job) {
     committed = true
     update({ phase: 'cleanup' })
     try {
-      await (ops.finish || finishMigration)(plan)
+      await (ops.finish || (local ? finishLocalResize : finishMigration))(plan)
     } catch {
       update({
         warning: '新槽已验证；旧容器/出口或备份整理未完成，请按文档核对保留资源',
@@ -206,7 +302,7 @@ async function runMigration(args, job) {
     if (!committed && touched) {
       update({ phase: 'rolling_back' })
       try {
-        await (ops.rollback || rollbackMigrationRuntime)(plan)
+        await (ops.rollback || (local ? rollbackLocalResize : rollbackMigrationRuntime))(plan)
         patchVmRecord(projectRoot, id, original)
         await boot()
         await wait(3000)
@@ -218,11 +314,13 @@ async function runMigration(args, job) {
         })
         if (!restored.ok) throw migrationError('migration_rollback_unhealthy', '原槽服务尚未恢复')
         update({ status: 'failed', phase: 'rolled_back', error: redactSecrets(err.message) })
-      } catch {
+      } catch (rollbackErr) {
         update({
           status: 'needs_attention',
           phase: 'rollback_failed',
-          error: '自动回滚未完成；保持维护暂停，请按文档核对两端，禁止同时启动两份槽位',
+          error: redactSecrets(
+            `自动回滚未完成（${rollbackErr?.message || rollbackErr}）；保持维护暂停，请按文档核对两端，禁止同时启动两份槽位`,
+          ),
         })
       }
     } else update({ status: 'failed', phase: 'failed', error: redactSecrets(err.message) })
@@ -230,6 +328,6 @@ async function runMigration(args, job) {
     if (held && job.public.status !== 'needs_attention') {
       clearScheduleHold(projectRoot, id, 'maintenance', { tag: `migration:${job.public.id}` })
     }
-    if (held) watchdog?.release?.(id)
+    if (held) watchdog?.release?.(id, `migration:${job.public.id}`)
   }
 }

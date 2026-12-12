@@ -7,6 +7,8 @@
  * when this account+session prefix is confirmed warm. max_tokens is an output
  * ceiling, not a cache write, and is not added (#385).
  */
+import { createHash } from 'node:crypto'
+import { BoundedLruCache } from '../cache/cache-client.mjs'
 import { peekCachePrefix } from '../protocol/cache-prefix.mjs'
 
 /**
@@ -126,16 +128,133 @@ export function cacheColdForAccount({
   body = null,
   now = Date.now(),
   preserveMessageCache = null,
+  ctx = null,
 } = {}) {
   const account = String(accountId || '').trim()
   const session = String(sessionId || '').trim()
   if (!account || !session || !body) return { cold: true, reason: 'unknown', prefix: null }
-  const prefix = peekCachePrefix(`${account}:${session}`, body, now, { preserveMessageCache })
+  const prefix = peekCachePrefix(`${account}:${session}`, body, now, { preserveMessageCache, ctx })
   if (!prefix) return { cold: true, reason: 'unknown', prefix: null }
   if (prefix.turn <= 1) return { cold: true, reason: 'first_turn', prefix }
   if (!prefix.confirmed) return { cold: true, reason: 'unconfirmed', prefix }
   if (prefix.break) return { cold: true, reason: 'prefix_break', prefix }
   return { cold: false, reason: 'warm', prefix }
+}
+
+// The account cache and the caller can keep the same message prefix even when
+// the pool rebuilds the outbound session ID. Only credit an upstream-reported
+// cache read for the same authenticated conversation, model, pool and account.
+function quotaPrefixDigest(body, count) {
+  const hash = createHash('sha256')
+  hash.update(
+    JSON.stringify([body.model, body.tools, body.system, body.tool_choice, body.thinking, body.output_config]),
+  )
+  for (let i = 0; i < count; i++) hash.update(JSON.stringify(body.messages[i]))
+  return hash.digest('hex')
+}
+
+export class VerifiedQuotaReads {
+  #reads = new BoundedLruCache()
+  #misses = new Map()
+  #missKeysByScope = new Map()
+  #pendingByScope = new Map()
+
+  begin(request) {
+    if (!request?.readScope) return
+    let pending = this.#pendingByScope.get(request.readScope)
+    if (!pending) {
+      pending = new Map()
+      this.#pendingByScope.set(request.readScope, pending)
+    }
+    pending.set(request, request.startedAt)
+  }
+
+  finish(request) {
+    if (!request?.readScope) return
+    const pending = this.#pendingByScope.get(request.readScope)
+    pending?.delete(request)
+    let minPendingAt = Infinity
+    if (pending) {
+      for (const startedAt of pending.values()) minPendingAt = Math.min(minPendingAt, startedAt)
+    }
+    if (pending && pending.size === 0) this.#pendingByScope.delete(request.readScope)
+
+    const keys = this.#missKeysByScope.get(request.readScope)
+    if (!keys) return
+    for (const key of keys) {
+      const missAt = this.#misses.get(key)
+      if (missAt < minPendingAt) {
+        this.#misses.delete(key)
+        keys.delete(key)
+      }
+    }
+    if (keys.size === 0) this.#missKeysByScope.delete(request.readScope)
+  }
+
+  remember(request, accountId, usage, quota, now = Date.now()) {
+    if (!request.readScope || !accountId) return
+    const key = JSON.stringify([request.readScope, accountId])
+    const previous = this.#reads.get(key, now).value
+    if (previous && previous.startedAt > request.startedAt) return
+    // Millisecond timestamps cannot order simultaneous requests; a miss wins ties in either completion order.
+    const missedAt = this.#misses.get(key)
+    if (missedAt !== undefined && missedAt >= request.startedAt) return
+    const read = Number(usage?.cache_read_input_tokens ?? usage?.cache_read_tokens ?? 0)
+    const uncached =
+      Number(usage?.input_tokens) + Number(usage?.cache_creation_input_tokens ?? usage?.cache_creation_tokens ?? 0)
+    const count = (request.body.messages?.length || 0) - 1
+    // Expire from dispatch using the shortest Anthropic cache lifetime.
+    const ttl = request.startedAt + 5 * 60_000 - now
+    if (ttl <= 0) {
+      this.#reads.delete(key)
+      return
+    }
+    if (
+      count < 1 ||
+      !Number.isFinite(uncached) ||
+      uncached < 0 ||
+      !Number.isFinite(read) ||
+      read < largeColdThresholdOf(quota)
+    ) {
+      // Keep a miss only while an older or same-time request in this scope can still complete with a hit.
+      this.#reads.delete(key)
+      const pending = this.#pendingByScope.get(request.readScope)
+      const hasOlderPending =
+        pending &&
+        [...pending].some(([candidate, startedAt]) => candidate !== request && startedAt <= request.startedAt)
+      if (hasOlderPending) {
+        this.#misses.set(key, request.startedAt)
+        let keys = this.#missKeysByScope.get(request.readScope)
+        if (!keys) {
+          keys = new Set()
+          this.#missKeysByScope.set(request.readScope, keys)
+        }
+        keys.add(key)
+      } else {
+        this.#misses.delete(key)
+        const keys = this.#missKeysByScope.get(request.readScope)
+        keys?.delete(key)
+        if (keys?.size === 0) this.#missKeysByScope.delete(request.readScope)
+      }
+      return
+    }
+    // Count the previous final message (often a tool result) again on the next
+    // request. It can lose its cache marker or change as the caller appends.
+    this.#reads.set(
+      key,
+      { startedAt: request.startedAt, count, digest: quotaPrefixDigest(request.body, count), uncached },
+      ttl,
+      now,
+    )
+  }
+
+  uncachedTokens(request, accountId, now) {
+    const read = this.#reads.get(JSON.stringify([request.readScope, accountId]), now).value
+    const body = request.body
+    if (!read || !Array.isArray(body?.messages) || body.messages.length < read.count) return null
+    if (quotaPrefixDigest(body, read.count) !== read.digest) return null
+    return read.uncached + estimateValue(body.messages.slice(read.count))
+  }
 }
 
 export function estimateRequestRisk(
@@ -155,8 +274,22 @@ export function estimateRequestRisk(
     body,
     now,
     preserveMessageCache: quotaRequest?.preserveMessageCache,
+    ctx: quotaRequest?.bodyCtx || null,
   })
-  const uncached = cache.cold ? parts.prompt : parts.lastUser
+  let uncached = cache.cold ? parts.prompt : parts.lastUser
+  if (
+    cache.reason === 'first_turn' &&
+    uncached >= threshold &&
+    quotaRequest?.readScope &&
+    quotaRequest.verifiedReads instanceof VerifiedQuotaReads
+  ) {
+    const remaining = quotaRequest.verifiedReads.uncachedTokens(quotaRequest, accountId, now)
+    if (remaining !== null && remaining < threshold) {
+      uncached = remaining
+      cache.cold = false
+      cache.reason = 'verified_cache_read'
+    }
+  }
   return {
     estimatedPromptTokens: parts.prompt,
     maxTokens: parts.maxOut,
@@ -179,4 +312,15 @@ export function resolveRequestRisk(opts = {}, accountId, quota = {}) {
     threshold: largeColdThresholdOf(quota),
     quotaRequest: req,
   })
+}
+
+export function isRequestTooLargeInBand({ quotaConfig = {}, risk = null, stale = 0 } = {}) {
+  if (!guardLargeColdEnabled(quotaConfig) || !risk) return false
+  const threshold = largeColdThresholdOf(quotaConfig)
+  const uncached = Number(risk.uncachedTokens) || 0
+  const large = risk.largeCold === true || uncached >= threshold
+  if (!large) return false
+  const coldLarge = risk.largeCold === true || (risk.cold !== false && uncached >= threshold)
+  const staleLarge = Number(stale) > 0 && large
+  return coldLarge || staleLarge
 }

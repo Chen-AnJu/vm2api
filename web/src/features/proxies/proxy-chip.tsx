@@ -45,7 +45,10 @@ export function ProxyChip({
   // （集群槽经节点本机出网），返回真实的出口 IP 与地理。接口只对 admin 开放；
   // 未绑定或被策略封禁的槽位没有可测的出口。
   const canProbe =
-    me.data?.role === 'admin' && bound && !vm.proxy?.blocked_reason
+    !vm.gemini &&
+    me.data?.role === 'admin' &&
+    bound &&
+    !vm.proxy?.blocked_reason
   const probe = useMutation({
     onMutate: () => toast.loading('正在探测出口…'),
     mutationFn: () =>
@@ -71,11 +74,8 @@ export function ProxyChip({
   const runProbe = () => {
     if (canProbe && !probe.isPending) probe.mutate()
   }
-  const label = bound
-    ? vm.proxy?.label?.trim() || host
-    : tone === 'danger'
-      ? '缺代理'
-      : '直连'
+  const name = vm.proxy?.label?.trim()
+  const label = bound ? name || host : tone === 'danger' ? '缺代理' : '直连'
   const title = blocked
     ? `${named} · IPv6 已关闭（设置 → SOCKS5 开启）`
     : nodeLocal
@@ -125,7 +125,9 @@ export function ProxyChip({
         <>
           <Globe className='size-3 shrink-0' aria-hidden />
           {compact ? null : (
-            <span className='field-host truncate text-xs'>{host}</span>
+            <span className={cn(!name && 'field-host', 'truncate text-xs')}>
+              {label}
+            </span>
           )}
           {blocked ? (
             <span className='shrink-0 text-[11px] text-muted-foreground'>

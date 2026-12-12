@@ -1,5 +1,6 @@
+import type { PoolStrategy } from '@/types/panel-routing'
 import type { OpenAIQuotaPolicy } from '@/types/panel-vm'
-import { Fingerprint, ShieldCheck, Waypoints } from 'lucide-react'
+import { Fingerprint, Layers, ShieldCheck, Waypoints } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -7,12 +8,44 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
 import { OpenaiQuotaSection } from './openai-quota-section'
+import {
+  DEFAULT_CODEX_USER_AGENT as DEFAULT_USER_AGENT,
+  codexCatalogVersionError,
+  normalizeOptionalPoolStrategy,
+} from './routing-draft'
 import { ChipGroup, PaneSection } from './scheduler-controls'
 
 type Block = Record<string, unknown>
 type Transport = 'prefer_websocket' | 'http'
+type OpenaiStrategyChoice = 'inherit' | PoolStrategy
 
-const DEFAULT_USER_AGENT = 'codex_cli_rs/0.160.0 (linux x86_64)'
+const OPENAI_STRATEGY_OPTIONS: readonly {
+  id: OpenaiStrategyChoice
+  title: string
+  desc: string
+}[] = [
+  {
+    id: 'inherit',
+    title: '跟随全局',
+    desc: '未单独覆盖时沿用「账号池」配置的默认策略。',
+  },
+  {
+    id: 'balanced',
+    title: '平衡',
+    desc: '同优先级内按权重加权平滑分摊负载，避免单槽过快触线。',
+  },
+  {
+    id: 'fill',
+    title: '填充',
+    desc: '同优先级内优先按高权重填满热账号，减少空闲账号唤醒。',
+  },
+  {
+    id: 'cache_first',
+    title: '缓存优先',
+    desc: '同优先级内优先复用本机/会话热缓存账号，未命中再按权重分配。',
+  },
+]
+
 const TRANSPORT_OPTIONS: [Transport, string][] = [
   ['prefer_websocket', '优先 WebSocket'],
   ['http', '仅 HTTP'],
@@ -36,6 +69,7 @@ export function OpenaiPane({
   onCodexChange,
   saving = false,
   pending = false,
+  pendingQuotaCards,
 }: {
   websocket: Block
   codex: Block
@@ -43,6 +77,9 @@ export function OpenaiPane({
   onCodexChange: (next: Block) => void
   saving?: boolean
   pending?: boolean
+  pendingQuotaCards?: Partial<
+    Record<'strategy' | 'gates' | 'concurrency' | 'rpm' | 'sessions', boolean>
+  >
 }) {
   const routeOn = codex.enabled !== false
   const globalWs = asBlock(websocket).enabled !== false
@@ -54,10 +91,20 @@ export function OpenaiPane({
   const transport: Transport =
     codex.upstream_transport === 'http' ? 'http' : 'prefer_websocket'
   const quota = asBlock(codex.quota) as Partial<OpenAIQuotaPolicy>
+  const codexPool = asBlock(codex.pool)
+  const strategyChoice: OpenaiStrategyChoice =
+    normalizeOptionalPoolStrategy(codexPool.strategy) ?? 'inherit'
   const responsesOn =
     asBlock(asBlock(codex.protocols)['openai.responses']).enabled !== false
 
   const update = (patch: Block) => onCodexChange({ ...codex, ...patch })
+  const setOpenaiStrategy = (next: OpenaiStrategyChoice) => {
+    if (next === 'inherit') {
+      update({ pool: { ...codexPool, strategy: null } })
+      return
+    }
+    update({ pool: { ...codexPool, strategy: next } })
+  }
   const setClient = (key: string, allow: boolean) =>
     update({
       clients: {
@@ -196,6 +243,23 @@ export function OpenaiPane({
           <section className='min-w-0 space-y-2'>
             <h4 className='text-xs font-medium text-muted-foreground'>入口</h4>
             <div className='divide-y'>
+              <SettingRow
+                label='官方 Codex 请求体透传'
+                desc={
+                  codex.official_passthrough !== false
+                    ? '开：仅经校验的官方 Codex CLI /v1/responses 请求体走透传快路径（仍剥离身份字段并重建会话）；第三方与跨协议一律走 IR 归一化。'
+                    : '关：官方 Codex 客户端也强制走统一 IR 归一与字段裁剪，不透传原始请求体。'
+                }
+              >
+                <Switch
+                  checked={codex.official_passthrough !== false}
+                  disabled={saving}
+                  onCheckedChange={(official_passthrough) =>
+                    update({ official_passthrough })
+                  }
+                  aria-label='官方 Codex 请求体透传'
+                />
+              </SettingRow>
               <SettingRow label='/v1/responses' desc='ChatGPT native。'>
                 <Switch
                   checked={responsesOn}
@@ -238,10 +302,66 @@ export function OpenaiPane({
         </div>
       </PaneSection>
 
+      <PaneSection
+        icon={Layers}
+        title='OpenAI 主池调度策略'
+        desc='控制 OpenAI（Codex）主池同优先级内的账号选择方式（routing.codex.pool.strategy）；受限账号保留在可用池内自动沉底。'
+        aside={
+          pendingQuotaCards?.strategy ? (
+            <Badge variant='secondary'>待保存</Badge>
+          ) : null
+        }
+      >
+        <div
+          role='radiogroup'
+          aria-label='OpenAI 调度策略'
+          className='grid gap-3 sm:grid-cols-2 xl:grid-cols-4'
+        >
+          {OPENAI_STRATEGY_OPTIONS.map((item) => {
+            const selected = item.id === strategyChoice
+            return (
+              <button
+                key={item.id}
+                type='button'
+                role='radio'
+                aria-checked={selected}
+                disabled={saving}
+                onClick={() => setOpenaiStrategy(item.id)}
+                className={cn(
+                  'flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 text-left transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
+                  selected
+                    ? 'border-primary bg-primary/5 ring-1 ring-primary/30'
+                    : 'hover:border-primary/40 hover:bg-accent/40'
+                )}
+              >
+                <div className='flex items-center justify-between gap-2'>
+                  <span className='text-sm font-semibold'>{item.title}</span>
+                  <span
+                    aria-hidden
+                    className={cn(
+                      'grid size-4 place-items-center rounded-full border',
+                      selected ? 'border-primary' : 'border-muted-foreground/40'
+                    )}
+                  >
+                    {selected ? (
+                      <span className='size-2 rounded-full bg-primary' />
+                    ) : null}
+                  </span>
+                </div>
+                <p className='text-xs leading-5 text-muted-foreground'>
+                  {item.desc}
+                </p>
+              </button>
+            )
+          })}
+        </div>
+      </PaneSection>
+
       <OpenaiQuotaSection
         quota={quota}
         saving={saving}
         pending={pending}
+        pendingCards={pendingQuotaCards}
         onChange={(patch) =>
           update({
             quota: {
@@ -275,7 +395,7 @@ export function OpenaiPane({
           </SettingRow>
           <SettingRow
             label='运行环境 Analytics 上报'
-            desc='默认关闭。打开后对 kernel 观察到的每个会话独立 POST 一次官方 codex_thread_initialized（/backend-api/codex/analytics-events/events）：真实 kernel 版本、系统、系统版本、架构、会话标识、模型与秒级时间。上报的是 kernel 所在宿主，不是下游用户电脑；此事件没有 turn_id，也不含 prompt、文件、主机名或 MAC。与安装标识无关。'
+            desc='默认关闭。打开后对 kernel 观察到的每个会话独立 POST 一次官方 codex_thread_initialized（/backend-api/codex/analytics-events/events）：真实 kernel 版本、所选 VM 内采集的系统、系统版本、架构、会话标识、模型与秒级时间。先对槽位采集身份；缺少 VM 特征时不发送，不回退控制面宿主或下游电脑。此事件没有 turn_id，也不含 prompt、文件、主机名或 MAC。与安装标识无关。'
           >
             <Switch
               checked={analytics.enabled === true}
@@ -288,43 +408,75 @@ export function OpenaiPane({
               aria-label='运行环境 Analytics 上报'
             />
           </SettingRow>
-          <SettingRow
-            label='Codex 目录客户端版本'
-            desc='auto 取官方 @openai/codex 版本并缓存，失败用 0.160.0。'
-          >
-            <Input
-              className='w-28'
-              maxLength={20}
-              value={String(codex.catalog_client_version ?? 'auto')}
-              placeholder='auto'
-              disabled={saving}
-              aria-label='Codex 目录客户端版本'
-              onChange={(e) =>
-                update({
-                  catalog_client_version: e.target.value || 'auto',
-                })
-              }
-            />
-          </SettingRow>
+          <div className='space-y-1.5 py-3'>
+            <SettingRow
+              label='Codex 目录客户端版本'
+              desc='auto 取官方 @openai/codex 版本并缓存；网络不可用且没有缓存时回退到 0.177.3。也可填写语义版本号（如 0.170.0），失焦或保存时若为空自动恢复 auto。'
+            >
+              <Input
+                className='w-32'
+                maxLength={20}
+                value={
+                  codex.catalog_client_version == null
+                    ? 'auto'
+                    : String(codex.catalog_client_version)
+                }
+                placeholder='auto'
+                disabled={saving}
+                aria-label='Codex 目录客户端版本'
+                aria-invalid={
+                  !!codexCatalogVersionError(codex.catalog_client_version)
+                }
+                onChange={(e) =>
+                  update({
+                    catalog_client_version: e.target.value,
+                  })
+                }
+                onBlur={(e) =>
+                  update({
+                    catalog_client_version: e.target.value.trim() || 'auto',
+                  })
+                }
+              />
+            </SettingRow>
+            {codexCatalogVersionError(codex.catalog_client_version) ? (
+              <p role='alert' className='text-xs text-destructive'>
+                {codexCatalogVersionError(codex.catalog_client_version)}
+              </p>
+            ) : null}
+          </div>
           <div className='space-y-2 py-3'>
             <div className='space-y-0.5'>
               <Label htmlFor='codex-user-agent'>上游 User-Agent</Label>
               <p className='text-xs text-muted-foreground'>
-                缺省为 {DEFAULT_USER_AGENT}。空输入会回到缺省，避免保存失败。
+                手动填写优先覆盖；留空或填 {DEFAULT_USER_AGENT}{' '}
+                使用内核内置版本。失焦或保存时若为空会自动恢复{' '}
+                {DEFAULT_USER_AGENT}。
               </p>
             </div>
             <Input
               id='codex-user-agent'
               className='w-full min-w-0 font-mono text-xs'
-              value={String(codex.user_agent ?? DEFAULT_USER_AGENT)}
+              value={
+                codex.user_agent == null
+                  ? DEFAULT_USER_AGENT
+                  : String(codex.user_agent)
+              }
               placeholder={DEFAULT_USER_AGENT}
               disabled={saving}
               spellCheck={false}
               autoComplete='off'
               aria-label='上游 User-Agent'
-              onChange={(e) =>
-                update({ user_agent: e.target.value || DEFAULT_USER_AGENT })
-              }
+              onChange={(e) => update({ user_agent: e.target.value })}
+              onBlur={(e) => {
+                const trimmed = e.target.value.trim()
+                update({
+                  user_agent:
+                    !trimmed || trimmed.toLowerCase() === 'auto'
+                      ? DEFAULT_USER_AGENT
+                      : trimmed,
+                })
+              }}
             />
           </div>
         </div>

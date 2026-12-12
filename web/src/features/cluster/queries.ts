@@ -14,14 +14,21 @@ import { api } from '@/lib/api'
 
 export const CLUSTER_NODES_KEY = ['panel', 'cluster', 'nodes'] as const
 
-export function clusterNodesQueryOptions(refetchInterval = 5000) {
+export function clusterNodesQueryOptions(
+  refetchInterval: number | false = false,
+  creatorAccount?: string
+) {
+  const path = '/api/panel/cluster/nodes'
   return queryOptions({
-    queryKey: CLUSTER_NODES_KEY,
+    queryKey: creatorAccount
+      ? [...CLUSTER_NODES_KEY, 'creators', creatorAccount]
+      : CLUSTER_NODES_KEY,
     queryFn: () =>
-      api<{ items: ClusterApiNode[] }>('/api/panel/cluster/nodes').then(
-        (d) => d.items
-      ),
+      api<{ items: ClusterApiNode[] }>(
+        creatorAccount ? `${path}?include_created_by=1` : path
+      ).then((d) => d.items),
     refetchInterval,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
   })
 }
@@ -34,6 +41,7 @@ export function clusterLocalQueryOptions() {
     queryKey: CLUSTER_LOCAL_KEY,
     queryFn: () => api<ClusterLocalStatus>('/api/panel/cluster/local'),
     refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     retry: false,
   })
@@ -58,6 +66,7 @@ export function dockerContainersQueryOptions(nodeId: string, enabled: boolean) {
       ).then((d) => d.items),
     enabled,
     refetchInterval: enabled ? 5000 : false,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     retry: false,
   })
@@ -135,6 +144,7 @@ export function slotImageJobQueryOptions(
     enabled: enabled && !!nodeId && !!kernel,
     refetchInterval: (query) =>
       query.state.data?.status === 'running' ? 3000 : false,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     retry: false,
   })

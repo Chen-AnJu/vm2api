@@ -4,7 +4,7 @@ export const LOGS_TABLE_COLUMNS = [
   { id: 'key', label: '密钥' },
   { id: 'sessionId', label: '出站 Session' },
   { id: 'ip', label: 'IP' },
-  { id: 'provider', label: '供应商' },
+  { id: 'provider', label: '虚拟机' },
   { id: 'reasoningEffort', label: '思考强度' },
   { id: 'tokens', label: 'Tokens' },
   { id: 'cache', label: '缓存' },
@@ -14,7 +14,7 @@ export const LOGS_TABLE_COLUMNS = [
 
 export type LogsTableColumn = (typeof LOGS_TABLE_COLUMNS)[number]['id']
 
-export const DEFAULT_HIDDEN_COLUMNS: LogsTableColumn[] = ['ip']
+export const DEFAULT_HIDDEN_COLUMNS: LogsTableColumn[] = ['ip', 'sessionId']
 
 const VALID: Record<string, true> = Object.fromEntries(
   LOGS_TABLE_COLUMNS.map((col) => [col.id, true])

@@ -16,7 +16,7 @@ import (
 // matches it. Matched as cur().known, it goes as the same placeholder again.
 //
 // What is cur().known is what cur().values holds (in memory only, bounded by
-// maxValues): the cur().values of the placeholders made since magpie started,
+// maxValues): the cur().values of the placeholders made since this process started,
 // for every request alike, since a placeholder is the same for the same
 // value whichever conversation it is in.
 
@@ -59,17 +59,6 @@ func addKnown(p, v string) {
 	g := gram(v, 0)
 	cur().knownBits[g/64] |= 1 << (g % 64)
 	cur().knownGen.Add(1)
-}
-
-// reindexKnown makes cur().known again from cur().values, after some were let go;
-// called with mu held.
-func reindexKnown() {
-	cur().known = map[string][]knownValue{}
-	cur().knownBits = [1 << 14]uint64{}
-	cur().knownGen.Add(1)
-	for p, v := range cur().values {
-		addKnown(p, v)
-	}
 }
 
 // kindOf is the kind in a placeholder: SECRET of {{SECRET_abcdefgh}}, or
@@ -217,7 +206,7 @@ func standsAlone(kind, s string, a, b int) bool {
 //
 // What is remembered is a hash of the text and of what o covers, and the
 // places of the cur().known cur().values in it; nothing of a value. A text no longer
-// remembered (sentEntries, or magpie started again) is masked with what is
+// remembered (sentEntries, or this process restarted) is masked with what is
 // cur().known then.
 const sentEntries = 1 << 16
 
@@ -265,11 +254,4 @@ func sentKnownAdd(k [32]byte, sp []span) {
 		cur().sentKnown.old, cur().sentKnown.cur = cur().sentKnown.cur, make(map[[32]byte][]span)
 	}
 	cur().sentKnown.cur[k] = sp
-}
-
-// resetSent forgets the texts sent (a test starts from nothing).
-func resetSent() {
-	cur().sentKnown.Lock()
-	defer cur().sentKnown.Unlock()
-	cur().sentKnown.cur, cur().sentKnown.old = nil, nil
 }

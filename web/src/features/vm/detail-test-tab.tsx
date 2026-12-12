@@ -14,9 +14,8 @@ import {
 import { TabsContent } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import {
-  DATAPLANE_HINT,
-  HOP_TRANSPORT_LABEL,
-  dataplaneLabel,
+  kernelRouteHint,
+  kernelRouteLabel,
 } from '@/features/vm/dataplane-contract'
 import { TestChatResultCard } from '@/features/vm/test-chat-result-card'
 import type { TestChatResult } from '@/features/vm/test-chat-types'
@@ -31,6 +30,7 @@ type VmTestTabProps = {
   credType: CredType
   isCodex?: boolean
   dataplane?: string | null
+  cragKernelVersion?: 'legacy' | 'v2' | null
   result: TestChatResult | null
   running: boolean
   modelsRefreshing: boolean
@@ -51,6 +51,7 @@ const CODEX_EFFORTS = [
   { id: 'high', label: 'high' },
   { id: 'xhigh', label: 'xhigh' },
   { id: 'max', label: 'max' },
+  { id: 'ultra', label: 'ultra' },
 ] as const
 
 export function VmTestTab(props: VmTestTabProps) {
@@ -73,6 +74,7 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
     credType,
     isCodex = false,
     dataplane,
+    cragKernelVersion,
     result,
     running,
     modelsRefreshing,
@@ -163,8 +165,8 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
                   ? '无凭证 · 测试会被拒绝，请先导入凭证'
                   : `${credTypeLabel(credType)}${
                       credType === 'setup-token' || credType === 'apikey'
-                        ? ' · 按 inference 入站，不走官方 Claude Code 四门'
-                        : ' · 官方 Claude Code 入站'
+                        ? ' · 按通用兼容接口测试，不要求官方 Claude Code 客户端特征'
+                        : ' · 按官方 Claude Code 请求形态测试'
                     }`}
             </p>
           </div>
@@ -172,8 +174,8 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
             <div className='space-y-1'>
               <Label>内核</Label>
               <p className='text-xs text-muted-foreground'>
-                {HOP_TRANSPORT_LABEL} · {dataplaneLabel(dataplane)}。
-                {DATAPLANE_HINT}
+                {kernelRouteLabel(dataplane, cragKernelVersion)}。
+                {kernelRouteHint(dataplane, cragKernelVersion)}
               </p>
             </div>
           )}

@@ -14,10 +14,21 @@ import { slotHost } from './slot-host.mjs'
 import { configuredIpv6Enabled, proxyBlockedReason } from './proxy-policy.mjs'
 
 function poolHitForVm(proxyPool, vm) {
-  if (!proxyPool || typeof proxyPool.snapshot !== 'function') return null
-  const list = proxyPool.snapshot()?.proxies || []
+  if (!proxyPool) return null
   const id = vm?.proxy?.id || vm?.proxy_id
   const vmId = vm?.id
+  if (typeof proxyPool.getById === 'function' || typeof proxyPool.findByVmId === 'function') {
+    if (id && typeof proxyPool.getById === 'function') {
+      const byId = proxyPool.getById(id)
+      if (byId) return byId
+    }
+    if (vmId && typeof proxyPool.findByVmId === 'function') {
+      return proxyPool.findByVmId(vmId) || null
+    }
+    return null
+  }
+  if (typeof proxyPool.snapshot !== 'function') return null
+  const list = proxyPool.snapshot()?.proxies || []
   return (
     list.find((p) => {
       if (id && p.id === id) return true
@@ -44,8 +55,12 @@ export function poolProxyUnavailable(hit) {
 
 export function resolveImportProxy({ vm, proxyPool, overrideUrl = null } = {}) {
   const hit = poolHitForVm(proxyPool, vm)
-  const ipv6Enabled = proxyPool?.snapshot?.().config?.ipv6_enabled ?? configuredIpv6Enabled()
-  const blocked = proxyBlockedReason(overrideUrl ? { url: overrideUrl } : hit || vm?.proxy, ipv6Enabled)
+  const ipv6Enabled =
+    typeof proxyPool?.getConfig === 'function'
+      ? proxyPool.getConfig()?.ipv6_enabled
+      : (proxyPool?.state?.config?.ipv6_enabled ?? proxyPool?.snapshot?.().config?.ipv6_enabled)
+  const resolvedIpv6Enabled = ipv6Enabled ?? configuredIpv6Enabled()
+  const blocked = proxyBlockedReason(overrideUrl ? { url: overrideUrl } : hit || vm?.proxy, resolvedIpv6Enabled)
   if (blocked || hit?.blocked_reason) {
     return { ok: false, proxyUrl: null, blocked: true, reason: blocked || hit.blocked_reason }
   }
@@ -77,4 +92,23 @@ export function resolveImportProxy({ vm, proxyPool, overrideUrl = null } = {}) {
   const fallback = socksUrlFromVm(vm)
   if (fallback) return { ok: true, proxyUrl: fallback, blocked: false, reason: null }
   return { ok: false, proxyUrl: null, blocked: false, reason: 'proxy_required' }
+}
+
+/**
+ * The exit an OAuth exchange leaves through, resolved at the point of use so a
+ * pool reallocation since the panel's own check decides it, never the VM record
+ * snapshot or an authorize session minted up to its TTL ago.
+ *
+ * Throws with the resolver's `reason` as `code`: an unusable exit must not
+ * quietly become the host's direct route.
+ */
+export function resolveSlotOAuthProxy(vm, proxyPool) {
+  const resolved = resolveImportProxy({ vm, proxyPool })
+  if (!resolved.ok) {
+    throw Object.assign(new Error('OAuth requires the target VM bound egress'), {
+      code: resolved.reason || 'proxy_required',
+    })
+  }
+  // '' is local egress (direct); a URL is the bound SOCKS5. Never null here.
+  return resolved.proxyUrl
 }

@@ -1,5 +1,17 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { compatibilityPatch } from './compat-patch'
+import { setPresetFlag } from '@/lib/persona-template'
+import { DEFAULT_ANTHROPIC_BRAND_CONFIG } from './anthropic-brand'
+import {
+  compatibilityPatch,
+  systemPromptSaveBody,
+  systemPromptSaveToast,
+} from './compat-patch'
+import {
+  DEFAULT_GEMINI_WAF_CONFIG,
+  cragGeminiPersonaFromCompat,
+  cragGeminiSystemPlacementFromCompat,
+} from './google-prompt'
 
 describe('system prompt save body', () => {
   it('sends only compatibility, never other routing sections', () => {
@@ -23,5 +35,445 @@ describe('system prompt save body', () => {
       persona_preset: 'zero',
       persona_inject: 'zero',
     })
+  })
+
+  it('never writes conflicting crag_persona_preset when saving Anthropic preset', () => {
+    const body = compatibilityPatch(
+      { persona_preset: 'official', crag_persona_preset: 'zero' },
+      {}
+    )
+    expect(body.compatibility).toEqual({
+      persona_preset: 'official',
+      persona_inject: 'official_prompt',
+    })
+    expect('crag_persona_preset' in body.compatibility).toBe(false)
+  })
+
+  it('formats save toast using only Anthropic and Google brand labels without CRAG jargon', () => {
+    const googleZero = systemPromptSaveToast('google', {
+      persona_preset: 'official_full',
+      craggemini_persona_preset: 'zero',
+    })
+    expect(googleZero).toBe('已保存 · Google · 0注入 · 首条用户消息内嵌')
+    expect(googleZero).not.toMatch(/crag|antigravity|agy/i)
+
+    const googleOfficial = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'official_full',
+    })
+    expect(googleOfficial).toBe(
+      '已保存 · Google · 官方提示词 · 首条用户消息内嵌'
+    )
+
+    const googleAppend = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'official_full',
+      craggemini_system_placement: 'system_prompt_append',
+    })
+    expect(googleAppend).toBe('已保存 · Google · 官方提示词')
+
+    const anthropicSynced = systemPromptSaveToast(
+      'anthropic',
+      { persona_preset: 'official_full' },
+      { updated: 0 }
+    )
+    expect(anthropicSynced).toBe(
+      '已保存 · Anthropic · 完整官方提示词 · 配置已同步'
+    )
+    expect(anthropicSynced).not.toMatch(/crag|kernel|跟随全局/i)
+
+    const anthropicHot = systemPromptSaveToast(
+      'anthropic',
+      { persona_preset: 'official' },
+      { updated: 3 }
+    )
+    expect(anthropicHot).toBe(
+      '已保存 · Anthropic · 官方提示词 · 已热更新 3 个槽'
+    )
+  })
+
+  it('exposes only Anthropic and Google brands on SystemPromptPage with zero CRAG/Antigravity/cli-node copy', () => {
+    const systemPage = readFileSync(
+      new URL('./index.tsx', import.meta.url),
+      'utf8'
+    )
+    const vmEditor = readFileSync(
+      new URL('../vm/persona-editor.tsx', import.meta.url),
+      'utf8'
+    )
+    expect(systemPage).toContain("label: 'Anthropic'")
+    expect(systemPage).toContain("label: 'Google'")
+    expect(systemPage).not.toContain('CRAG v2 print')
+    expect(systemPage).not.toContain('CragPrintPanel')
+    expect(systemPage).not.toContain('CRAGGemini')
+    expect(systemPage).not.toContain('Antigravity')
+    expect(systemPage).not.toContain('cli-node')
+    expect(systemPage).not.toContain('wrap/crag')
+    expect(vmEditor).not.toContain('CRAG v2 print')
+    expect(vmEditor).not.toContain('resolved_crag_print_persona')
+  })
+
+  it('normalizes Google zero aliases consistently and formats zero_inject save toast', () => {
+    for (const alias of [
+      'zero',
+      'zero_inject',
+      'ZERO_INJECT',
+      '0',
+      '0-inject',
+      '0inject',
+      'replace',
+    ]) {
+      expect(
+        cragGeminiPersonaFromCompat({ craggemini_persona_preset: alias })
+      ).toBe('zero')
+    }
+    for (const officialVal of ['official_full', '', undefined]) {
+      expect(
+        cragGeminiPersonaFromCompat({ craggemini_persona_preset: officialVal })
+      ).toBe('official_full')
+    }
+    expect(
+      systemPromptSaveToast('google', {
+        craggemini_persona_preset: 'zero_inject',
+      })
+    ).toBe('已保存 · Google · 0注入 · 首条用户消息内嵌')
+  })
+
+  it('round-trips usage_passthrough_presets ON -> OFF cleanly with compatibilityPatch', () => {
+    const server = {
+      persona_preset: 'official',
+      usage_passthrough_presets: {
+        official: true,
+        official_full: false,
+        zero: false,
+        custom: false,
+      },
+    }
+    const turnedOff = setPresetFlag(
+      server,
+      'usage_passthrough_presets',
+      'official',
+      false,
+      server
+    )
+    expect(compatibilityPatch(turnedOff, server).compatibility).toEqual({
+      persona_preset: 'official',
+      persona_inject: 'official_prompt',
+      usage_passthrough_presets: {
+        official: false,
+        official_full: false,
+        zero: false,
+        custom: false,
+      },
+    })
+
+    const unsavedOn = setPresetFlag(
+      { persona_preset: 'official' },
+      'usage_passthrough_presets',
+      'official',
+      true,
+      {}
+    )
+    const unsavedOff = setPresetFlag(
+      unsavedOn,
+      'usage_passthrough_presets',
+      'official',
+      false,
+      {}
+    )
+    expect(
+      compatibilityPatch(unsavedOff, { persona_preset: 'official' })
+        .compatibility
+    ).toEqual({
+      persona_preset: 'official',
+      persona_inject: 'official_prompt',
+    })
+  })
+
+  it('sends changed Google inbound mode & normalized rules in compatibilityPatch and formats save toast cleanly', () => {
+    const server = {
+      persona_preset: 'official_full',
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'default',
+      craggemini_system_prompt_rules: [],
+    }
+    const draft = {
+      ...server,
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_prompt_rules: [
+        {
+          id: 'rule-1',
+          enabled: true,
+          match_type: 'literal',
+          pattern: 'Codex',
+          action: 'remove',
+          replacement: 'should-be-cleared',
+          case_sensitive: false,
+        },
+      ],
+    }
+    expect(compatibilityPatch(draft, server).compatibility).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_prompt_rules: [
+        {
+          id: 'rule-1',
+          enabled: true,
+          match_type: 'literal',
+          pattern: 'Codex',
+          action: 'remove',
+          replacement: '',
+          case_sensitive: false,
+        },
+      ],
+    })
+
+    // Unchanged rules are omitted from diff-only patch
+    expect(compatibilityPatch(server, server).compatibility).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+    })
+
+    const strictToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+    })
+    expect(strictToast).toBe('已保存 · Google · 官方提示词 · 严格纯净模式')
+    expect(strictToast).not.toMatch(/crag|antigravity|agy/i)
+
+    const keywordToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'zero',
+      craggemini_inbound_system_mode: 'keyword_replace',
+    })
+    expect(keywordToast).toBe(
+      '已保存 · Google · 0注入 · 关键字过滤 · 首条用户消息内嵌'
+    )
+    expect(keywordToast).not.toMatch(/crag|antigravity|agy/i)
+  })
+
+  it('serializes craggemini_system_placement diff-only in compatibilityPatch, preserves it under strict_pure, and formats Google toast cleanly', () => {
+    expect(cragGeminiSystemPlacementFromCompat(undefined)).toBe('contents')
+    expect(
+      cragGeminiSystemPlacementFromCompat({
+        craggemini_system_placement: 'user_attachment',
+      })
+    ).toBe('contents')
+
+    const server = {
+      persona_preset: 'official_full',
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'default',
+      craggemini_system_placement: 'system_prompt_append',
+    }
+
+    // Unchanged default placement is omitted from diff-only patch
+    expect(compatibilityPatch(server, server).compatibility).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+    })
+
+    // Switching system_prompt_append -> contents sends only the changed placement key
+    expect(
+      compatibilityPatch(
+        { ...server, craggemini_system_placement: 'contents' },
+        server
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_system_placement: 'contents',
+    })
+
+    // Switching contents -> system_prompt_append sends system_prompt_append
+    const serverContents = {
+      ...server,
+      craggemini_system_placement: 'contents',
+    }
+    expect(
+      compatibilityPatch(
+        {
+          ...serverContents,
+          craggemini_system_placement: 'system_prompt_append',
+        },
+        serverContents
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_system_placement: 'system_prompt_append',
+    })
+
+    // Switching inbound mode to strict_pure preserves unchanged contents placement on server
+    expect(
+      compatibilityPatch(
+        { ...serverContents, craggemini_inbound_system_mode: 'strict_pure' },
+        serverContents
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+    })
+
+    // Legacy alias in draft normalizes to canonical 'contents'
+    expect(
+      compatibilityPatch(
+        { ...server, craggemini_system_placement: 'user_attachment' },
+        server
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_system_placement: 'contents',
+    })
+
+    const contentsDefaultToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'default',
+      craggemini_system_placement: 'contents',
+    })
+    expect(contentsDefaultToast).toBe(
+      '已保存 · Google · 官方提示词 · 首条用户消息内嵌'
+    )
+    expect(contentsDefaultToast).not.toMatch(/crag|antigravity|agy/i)
+
+    const contentsKeywordToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'zero',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_placement: 'contents',
+    })
+    expect(contentsKeywordToast).toBe(
+      '已保存 · Google · 0注入 · 关键字过滤 · 首条用户消息内嵌'
+    )
+    expect(contentsKeywordToast).not.toMatch(/crag|antigravity|agy/i)
+
+    // strict_pure overrides contents so toast omits placement suffix
+    const strictOverriddenToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+      craggemini_system_placement: 'contents',
+    })
+    expect(strictOverriddenToast).toBe(
+      '已保存 · Google · 官方提示词 · 严格纯净模式'
+    )
+  })
+
+  it('includes gemini.waf_sanitizer in systemPromptSaveBody only when changed and never leaks sibling gemini fields or catalog', () => {
+    const server = {
+      compatibility: {
+        persona_preset: 'official_full',
+        craggemini_persona_preset: 'official_full',
+      },
+      gemini: {
+        pool: { strategy: 'round_robin' },
+        waf_sanitizer: { ...DEFAULT_GEMINI_WAF_CONFIG },
+      },
+      gemini_waf_catalog: { version: '1', tracks: [], rule_groups: [] },
+    }
+
+    // Unchanged WAF config -> omits gemini key completely
+    const unchanged = systemPromptSaveBody(structuredClone(server), server)
+    expect(Object.keys(unchanged)).toEqual(['compatibility'])
+    expect('gemini' in unchanged).toBe(false)
+
+    // Changed WAF switch + custom rule -> includes normalized gemini.waf_sanitizer only
+    // Legacy apply_to_google_direct: true is always normalized to false (Google direct is exempt)
+    const draft = structuredClone(server)
+    draft.gemini.waf_sanitizer = {
+      ...DEFAULT_GEMINI_WAF_CONFIG,
+      strip_ctf_policy: 'harness_only',
+      rewrite_codemode: false,
+      apply_to_google_direct: true,
+      custom_rules: [
+        {
+          id: 'waf-rule-1',
+          label: '清理伪头',
+          enabled: true,
+          scope: 'prompt',
+          pattern: 'x-custom-billing: *',
+          replacement: '',
+        },
+      ],
+    }
+    const changed = systemPromptSaveBody(draft, server)
+    expect(Object.keys(changed)).toEqual(['compatibility', 'gemini'])
+    expect(changed.gemini).toEqual({
+      waf_sanitizer: {
+        ...DEFAULT_GEMINI_WAF_CONFIG,
+        strip_ctf_policy: 'harness_only',
+        rewrite_codemode: false,
+        apply_to_google_direct: false,
+        custom_rules: [
+          {
+            id: 'waf-rule-1',
+            label: '清理伪头',
+            enabled: true,
+            scope: 'prompt',
+            pattern: 'x-custom-billing: *',
+            replacement: '',
+          },
+        ],
+      },
+    })
+    expect('pool' in (changed.gemini as Record<string, unknown>)).toBe(false)
+    expect('gemini_waf_catalog' in changed).toBe(false)
+  })
+
+  it('includes anthropic.brand_sanitizer in systemPromptSaveBody only when changed and never leaks sibling anthropic fields or catalog', () => {
+    const server = {
+      compatibility: {
+        persona_preset: 'official_full',
+      },
+      anthropic: {
+        extra_setting: 'keep-me',
+        brand_sanitizer: { ...DEFAULT_ANTHROPIC_BRAND_CONFIG },
+      },
+      anthropic_brand_catalog: { version: '1', tracks: [], rule_groups: [] },
+    }
+
+    // Unchanged brand_sanitizer -> omits anthropic key completely
+    const unchanged = systemPromptSaveBody(structuredClone(server), server)
+    expect(Object.keys(unchanged)).toEqual(['compatibility'])
+    expect('anthropic' in unchanged).toBe(false)
+
+    // Changed replacement_mode + toggle + custom rule -> includes normalized anthropic.brand_sanitizer only
+    const draft = structuredClone(server)
+    draft.anthropic.brand_sanitizer = {
+      ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      replacement_mode: 'blank',
+      clean_open_source_models: false,
+      custom_rules: [
+        {
+          id: 'brand-rule-1',
+          label: '清理竞品',
+          enabled: true,
+          scope: 'prompt',
+          pattern: 'Powered by *',
+          replacement: 'Powered by Claude',
+        },
+      ],
+    }
+    const changed = systemPromptSaveBody(draft, server)
+    expect(Object.keys(changed)).toEqual(['compatibility', 'anthropic'])
+    expect(changed.anthropic).toEqual({
+      brand_sanitizer: {
+        ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+        replacement_mode: 'blank',
+        clean_open_source_models: false,
+        custom_rules: [
+          {
+            id: 'brand-rule-1',
+            label: '清理竞品',
+            enabled: true,
+            scope: 'prompt',
+            pattern: 'Powered by *',
+            replacement: 'Powered by Claude',
+          },
+        ],
+      },
+    })
+    expect(
+      'extra_setting' in (changed.anthropic as Record<string, unknown>)
+    ).toBe(false)
+    expect('anthropic_brand_catalog' in changed).toBe(false)
   })
 })

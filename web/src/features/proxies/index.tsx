@@ -2,7 +2,7 @@ import { useCallback, useDeferredValue, useMemo, useState } from 'react'
 import { useMutation, useMutationState, useQuery } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
 import type { VmProxySnap } from '@/types/panel-vm'
-import { Plus, Settings2 } from 'lucide-react'
+import { CheckSquare, Plus, Settings2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -20,8 +20,26 @@ import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { anthropicFailureText } from './proxy-anthropic'
+import { ProxyBatchBar } from './proxy-batch-bar'
+import { copyProxyAddresses, orderedSelectedProxies } from './proxy-batch-copy'
+import { ProxyBatchDialog } from './proxy-batch-dialog'
+import {
+  canUseProxyBatch,
+  probeProxyAnthropic,
+  proxyBatchPermissions,
+  toggleProxyRangeSelection,
+  type ProxyBatchAction,
+  type ProxyBatchSelection,
+} from './proxy-batch-model'
 import { ProxyBulkActions } from './proxy-bulk-actions'
 import { ProxyEditDialog } from './proxy-edit-dialog'
+import {
+  proxyGeminiRows,
+  proxyPageGeminiSeats,
+  proxyTakesGemini,
+} from './proxy-gemini-seats'
 import { createProxyHover } from './proxy-hover'
 import { ProxyImportPanel } from './proxy-import-panel'
 import { ProxyList } from './proxy-list'
@@ -56,6 +74,7 @@ import {
 import { proxiesQueryOptions, useRefreshProxies } from './queries'
 
 const PROBE_KEY = ['panel', 'proxies', 'probe'] as const
+const ANTHROPIC_KEY = ['panel', 'proxies', 'anthropic'] as const
 const GEO_KEY = ['panel', 'proxies', 'geo'] as const
 const COPY_KEY = ['panel', 'proxies', 'reveal'] as const
 const TOGGLE_KEY = ['panel', 'proxies', 'toggle'] as const
@@ -119,6 +138,9 @@ export function ProxiesPage() {
     open: boolean
     kind: 'import' | 'settings'
   }>({ open: false, kind: 'import' })
+  // 池设置改成草稿提交后，关闭抽屉会丢掉未保存的改动，所以要拦一下。
+  const [settingsDirty, setSettingsDirty] = useState(false)
+  const [discardOpen, setDiscardOpen] = useState(false)
   const [dragVm, setDragVm] = useState('')
   const [delId, setDelId] = useState('')
   const [disableId, setDisableId] = useState('')
@@ -127,6 +149,10 @@ export function ProxiesPage() {
     id: string
     vmId: string
   } | null>(null)
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
+  const [batchAction, setBatchAction] = useState<ProxyBatchAction | null>(null)
   const deferredQuery = useDeferredValue(query.trim().toLowerCase())
 
   const list = useMemo(() => px.data?.proxies || [], [px.data?.proxies])
@@ -142,6 +168,21 @@ export function ProxiesPage() {
   const total = Number(tot.total ?? list.length)
   const slotsUsed = Number(tot.slots_used ?? tot.bound ?? 0)
   const slotsCap = Number(tot.slots_cap ?? total * bindLimit)
+  // Gemini 席位：上限来自池配置（旧后端没有 `bind_limit_gemini` 就不显示 Gemini 表），
+  // 占用从 Gemini 环境列表现算、不写在代理上；环境列表只有管理员读得到。
+  const geminiInventory = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: canManage && cfg.bind_limit_gemini != null,
+  })
+  const geminiSeats = useMemo(
+    () =>
+      proxyPageGeminiSeats(
+        canManage,
+        cfg.bind_limit_gemini,
+        geminiInventory.data
+      ),
+    [canManage, cfg.bind_limit_gemini, geminiInventory.data]
+  )
 
   const sorted = useMemo(
     () => sortedProxies(list, sortKey, sortDir),
@@ -167,6 +208,99 @@ export function ProxiesPage() {
     [region, matchesOthers]
   )
   const rows = useMemo(() => sorted.filter(matches), [sorted, matches])
+  const gemini = useMemo(
+    () =>
+      geminiSeats
+        ? {
+            seats: geminiSeats,
+            all: sorted.filter(proxyTakesGemini),
+            rows: proxyGeminiRows(sorted, geminiSeats, {
+              filter,
+              query: deferredQuery,
+              inRegion: (p) => proxyInRegion(p, region),
+              vmName: (id) => vmById.get(id)?.name || '',
+            }),
+          }
+        : null,
+    [geminiSeats, sorted, filter, deferredQuery, region, vmById]
+  )
+  const batchPerms = useMemo(
+    () => proxyBatchPermissions(me.data?.role),
+    [me.data?.role]
+  )
+  const canBatch = canUseProxyBatch(me.data?.role)
+  const proxyById = useMemo(
+    () =>
+      new Map(
+        list.filter((p) => Boolean(p.id)).map((p) => [p.id as string, p])
+      ),
+    [list]
+  )
+  const liveSelectedIds = useMemo(() => {
+    if (!selectedIds.size) return new Set<string>()
+    const next = new Set<string>()
+    for (const id of selectedIds) {
+      if (proxyById.has(id)) next.add(id)
+    }
+    return next
+  }, [selectedIds, proxyById])
+  const selectedProxies = useMemo(() => {
+    const out: VmProxySnap[] = []
+    for (const id of liveSelectedIds) {
+      const proxy = proxyById.get(id)
+      if (proxy) out.push(proxy)
+    }
+    return out
+  }, [liveSelectedIds, proxyById])
+  const orderedVisibleIds = useMemo(
+    () => rows.map((p) => p.id || '').filter(Boolean),
+    [rows]
+  )
+  const visibleIdSet = useMemo(
+    () => new Set(orderedVisibleIds),
+    [orderedVisibleIds]
+  )
+  const hiddenSelectedCount = useMemo(() => {
+    let n = 0
+    for (const id of liveSelectedIds) {
+      if (!visibleIdSet.has(id)) n += 1
+    }
+    return n
+  }, [liveSelectedIds, visibleIdSet])
+  const exitBatchMode = useCallback(() => {
+    setBatchMode(false)
+    setSelectedIds(new Set())
+    setSelectAnchor(null)
+    setBatchAction(null)
+  }, [])
+  const batchSelection: ProxyBatchSelection | undefined =
+    canBatch && batchMode
+      ? {
+          selectedIds: liveSelectedIds,
+          onToggle: (id, shiftKey = false) => {
+            setSelectedIds((prev) =>
+              toggleProxyRangeSelection(
+                orderedVisibleIds,
+                prev,
+                id,
+                selectAnchor,
+                shiftKey
+              )
+            )
+            setSelectAnchor(id)
+          },
+          onToggleMany: (ids, select) => {
+            setSelectedIds((prev) => {
+              const next = new Set(prev)
+              for (const id of ids) {
+                if (select) next.add(id)
+                else next.delete(id)
+              }
+              return next
+            })
+          },
+        }
+      : undefined
   const regions = useMemo(
     () => regionGroups(list, bindLimit, matchesOthers),
     [list, bindLimit, matchesOthers]
@@ -191,6 +325,23 @@ export function ProxiesPage() {
       }),
     onSuccess: async () => {
       toast.success('探测完成')
+      await refresh()
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+  const anthropicOne = useMutation({
+    mutationKey: ANTHROPIC_KEY,
+    mutationFn: (id: string) => probeProxyAnthropic(id),
+    onSuccess: async (data) => {
+      const a = data.anthropic
+      if (!a) toast.error('未返回检测结果')
+      else if (a.ok) {
+        toast.success(
+          a.latency_ms != null
+            ? `Anthropic 可达 ${a.latency_ms}ms`
+            : 'Anthropic 可达'
+        )
+      } else toast.warning(`Anthropic 检测失败：${anthropicFailureText(a)}`)
       await refresh()
     },
     onError: (error: Error) => toast.error(error.message),
@@ -305,7 +456,17 @@ export function ProxiesPage() {
     onError: (error: Error) => toast.error(error.message),
   })
 
+  const copyBatch = useMutation({
+    mutationFn: copyProxyAddresses,
+    onSuccess: (count) =>
+      toast.success(
+        `已复制 ${count} 条代理地址（含账密），每行一条，可直接批量导入`
+      ),
+    onError: (error: Error) => toast.error(error.message),
+  })
+
   const probing = usePendingIds(PROBE_KEY)
+  const anthropicing = usePendingIds(ANTHROPIC_KEY)
   const geoing = usePendingIds(GEO_KEY)
   const copying = usePendingIds(COPY_KEY)
   const toggling = usePendingIds(TOGGLE_KEY)
@@ -318,6 +479,7 @@ export function ProxiesPage() {
     ...(canManage
       ? {
           onProbe: (id: string) => probeOne.mutate(id),
+          onAnthropicProbe: (id: string) => anthropicOne.mutate(id),
           onGeo: (id: string) => geoOne.mutate(id),
           onToggleEnabled: (item: VmProxySnap) => {
             if (!item.id) return
@@ -388,7 +550,7 @@ export function ProxiesPage() {
                 onClick={() => setDrawer({ open: true, kind: 'settings' })}
               >
                 <Settings2 aria-hidden='true' />
-                池设置
+                代理池设置
               </Button>
             </>
           ) : null}
@@ -491,12 +653,74 @@ export function ProxiesPage() {
               dragVm={dragVm}
               pending={{
                 probe: firstOf(probing),
+                anthropic: firstOf(anthropicing),
                 geo: firstOf(geoing),
                 copy: firstOf(copying),
                 toggle: firstOf(toggling),
                 binding: bind.isPending || unbind.isPending,
               }}
               actions={actions}
+              toolbarAction={
+                canBatch ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant={batchMode ? 'default' : 'outline'}
+                    aria-pressed={batchMode}
+                    className='h-8 gap-1.5 text-xs'
+                    disabled={!list.length && !batchMode}
+                    onClick={() => {
+                      if (batchMode) exitBatchMode()
+                      else setBatchMode(true)
+                    }}
+                  >
+                    <CheckSquare className='size-3.5' aria-hidden='true' />
+                    批量操作
+                  </Button>
+                ) : undefined
+              }
+              batchBar={
+                canBatch && batchMode ? (
+                  <ProxyBatchBar
+                    visibleProxies={rows}
+                    selectedProxies={selectedProxies}
+                    hiddenSelectedCount={hiddenSelectedCount}
+                    perms={batchPerms}
+                    onCopy={() =>
+                      copyBatch.mutate(
+                        orderedSelectedProxies(sorted, liveSelectedIds)
+                      )
+                    }
+                    copying={copyBatch.isPending}
+                    onSelectIds={(ids, mode) => {
+                      if (mode === 'replace') {
+                        setSelectedIds(new Set(ids))
+                        setSelectAnchor(ids[ids.length - 1] ?? null)
+                        return
+                      }
+                      const allIn =
+                        ids.length > 0 &&
+                        ids.every((id) => liveSelectedIds.has(id))
+                      setSelectedIds((prev) => {
+                        const next = new Set(prev)
+                        for (const id of ids) {
+                          if (allIn) next.delete(id)
+                          else next.add(id)
+                        }
+                        return next
+                      })
+                    }}
+                    onClear={() => {
+                      setSelectedIds(new Set())
+                      setSelectAnchor(null)
+                    }}
+                    onTrigger={(action) => setBatchAction(action)}
+                    onExit={exitBatchMode}
+                  />
+                ) : undefined
+              }
+              selection={batchSelection}
+              gemini={gemini}
             />
           </div>
         </div>
@@ -504,39 +728,61 @@ export function ProxiesPage() {
       <Sheet
         open={drawer.open}
         onOpenChange={(open) => {
-          if (!open) setDrawer((d) => ({ ...d, open: false }))
+          if (open) return
+          // 池设置是草稿提交：有未保存的改动就先问一句，别让滑出动画把改动带走。
+          if (drawer.kind === 'settings' && settingsDirty) {
+            setDiscardOpen(true)
+            return
+          }
+          setDrawer((d) => ({ ...d, open: false }))
         }}
       >
         <SheetContent
           side='right'
-          className='w-[95vw] gap-0 overflow-y-auto sm:max-w-[420px]'
+          // 窄屏不再糊满整屏：留出可见的遮罩边，让「这是一层浮层」看得出来。
+          // p-0 + flex 把滚动交给内容区，底部确认栏才能常驻可见。
+          className='flex w-[88vw] max-w-[360px] flex-col gap-0 p-0 sm:max-w-[420px]'
         >
           <SheetHeader className='border-b'>
             <SheetTitle>
-              {drawer.kind === 'settings' ? '池设置' : '添加代理'}
+              {drawer.kind === 'settings' ? '代理池设置' : '添加代理'}
             </SheetTitle>
             <SheetDescription className='text-xs'>
               {drawer.kind === 'settings'
-                ? '绑定上限、自动探测、出口 DNS 与时区跟随，对整个代理池生效。'
-                : '粘贴 SOCKS5 行批量导入，或添加走所在 VPS 出口的本地代理。'}
+                ? '这些设置作用于整个代理池。想单独调一条代理，到那一行的「编辑」里改。'
+                : '一行一条粘进来批量添加，或者加一条直接走本机 VPS 出口的代理。'}
             </SheetDescription>
           </SheetHeader>
-          <div className='p-4'>
-            {drawer.kind === 'settings' ? (
-              <ProxyManagePanel
-                proxies={list}
-                bindLimit={bindLimit}
-                probeMin={probeMin}
-                dnsPrimary={String(cfg.dns_primary || 'auto')}
-                dnsDisableSvcbHttps={cfg.dns_disable_svcb_https === true}
-                followProxyTimezone={cfg.follow_proxy_timezone !== false}
-              />
-            ) : (
+          {drawer.kind === 'settings' ? (
+            <ProxyManagePanel
+              proxies={list}
+              bindLimit={bindLimit}
+              probeMin={probeMin}
+              dnsPrimary={String(cfg.dns_primary || 'auto')}
+              followProxyTimezone={cfg.follow_proxy_timezone !== false}
+              onDirtyChange={setSettingsDirty}
+            />
+          ) : (
+            <div className='min-h-0 flex-1 overflow-y-auto p-4'>
               <ProxyImportPanel hasLocal={list.some(proxyIsControlLocal)} />
-            )}
-          </div>
+            </div>
+          )}
         </SheetContent>
       </Sheet>
+      <ConfirmDialog
+        open={discardOpen}
+        onOpenChange={(open) => !open && setDiscardOpen(false)}
+        title='放弃未保存的改动？'
+        desc='代理池设置里有改动还没保存，关掉就没了。'
+        confirmText='放弃并关闭'
+        cancelBtnText='继续编辑'
+        destructive
+        handleConfirm={() => {
+          setDiscardOpen(false)
+          setSettingsDirty(false)
+          setDrawer((d) => ({ ...d, open: false }))
+        }}
+      />
       <ProxyEditDialog
         proxy={editing}
         onOpenChange={(open) => !open && setEditId('')}
@@ -580,6 +826,21 @@ export function ProxiesPage() {
         isLoading={setEnabled.isPending}
         handleConfirm={() => {
           if (disableId) setEnabled.mutate({ id: disableId, on: false })
+        }}
+      />
+      <ProxyBatchDialog
+        action={batchAction}
+        selectedProxies={selectedProxies}
+        onOpenChange={(open) => {
+          if (!open) setBatchAction(null)
+        }}
+        onFinished={(succeededIds) => {
+          if (!succeededIds.length) return
+          setSelectedIds((prev) => {
+            const next = new Set(prev)
+            for (const id of succeededIds) next.delete(id)
+            return next
+          })
         }}
       />
     </PageHeader>

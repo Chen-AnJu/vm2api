@@ -1,481 +1,299 @@
-/**
- * Official `claude auth login` inside a slot that already has a running
- * container and an installed cli-node. The CLI owns PKCE, the authorize URL
- * and the token exchange. The host only extracts the URL, feeds the pasted
- * code, and reads the full OAuth grant the CLI wrote.
- *
- * This is not `claude setup-token` or the separate kin-oauth-auth helper.
- * Cookie import and setup-token stay on their own paths.
- */
-import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import crypto from 'node:crypto'
-import { fileURLToPath } from 'node:url'
-import { containerName, inspectContainer, officialCcUidGid } from '../vm/vm-runtime.mjs'
-import { officialCcHome, officialCcHostCli } from './official-cc-bootstrap.mjs'
-import { execDetached, inspectContainerOrNull } from '../cluster/docker-remote.mjs'
-import { CONTAINER_CLI_NODE_BIN } from '../vm/slot-engine.mjs'
-import { OFFICIAL_CLI_VERSION } from '../identity/vm-identity.mjs'
-import { slotExecArgv, slotExecCmd } from '../vm/slot-exec.mjs'
-import { getVm } from '../vm/vm-registry.mjs'
+import { inspectContainer } from '../vm/vm-runtime.mjs'
+import { execCapture, inspectContainerOrNull } from '../cluster/docker-remote.mjs'
+import { isCustomOsSlot, resolveHostSharedStoreDir, validateReadOnlyNoFollowPath } from '../vm/custom-os-runtime.mjs'
+import { resolveActiveCragClaude } from '../vm/slot-engine.mjs'
+import { slotExecCmd, slotExecContainer } from '../vm/slot-exec.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
-import { FULL_OAUTH_SCOPE } from './oauth-contract.mjs'
 import { flattenOauthIdentity } from './oauth-identity.mjs'
-import { prepareSlotOAuth } from './guest-oauth-helper.mjs'
-import { slotExec } from '../vm/slot-runtime.mjs'
+import {
+  cragSlotArch,
+  cragV2PackageRoot,
+  installedCragV2Root,
+  materializeCragV2,
+  resolveSharedStoreCragCurrentDir,
+  verifyCragV2Tree,
+} from '../vm/wrap-cli-runtime.mjs'
 
-export const AUTH_LOGIN_SESSION_TTL_MS = 30 * 60 * 1000
 export const AUTH_LOGIN_SOURCE = 'claude-auth-login'
 export const AUTH_LOGIN_FLAVOR = 'claude_code'
 
-const URL_WAIT_MS = 45_000
-const TOKEN_WAIT_MS = 90_000
+const SHARED_CURRENT_TARGET_RE = /^versions\/(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\/claude$/
 
 function fail(code, message) {
-  const err = new Error(message)
-  err.code = code
-  return err
+  return Object.assign(new Error(message), { code })
 }
 
-function scriptsDir() {
-  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../scripts')
+function usesCustomOsSharedStore(vm, opts = null) {
+  if (slotHost(vm).bakedKernel) return false
+  return isCustomOsSlot(vm, opts)
 }
 
-export function authLoginSessionDir(projectRoot, vmId) {
-  return path.join(projectRoot, 'vms', vmId, 'run', 'auth-login')
-}
-
-/** Official `claude auth login` prints the manual CAI URL, not the console authorize page. */
-export function extractAuthLoginUrl(raw = '') {
-  const text = String(raw || '')
-  const osc = text.match(/\x1b\]8;[^;]*;(https:\/\/claude\.com\/cai\/oauth\/authorize\?[^\x07]+)\x07/)
-  if (osc?.[1]) return osc[1].trim()
-  const stripped = text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r/g, '')
-  const compact = stripped.replace(/\s+/g, '')
-  const m = compact.match(/https:\/\/claude\.com\/cai\/oauth\/authorize\?[A-Za-z0-9_\-.=&%+]+/)
-  return m ? m[0] : ''
-}
-
-function readJson(file) {
+function verifyElf64ArchFast(filePath, expectedArch) {
+  let fd
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'))
-  } catch {
-    return null
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)
+    fd = fs.openSync(filePath, flags)
+    const head = Buffer.alloc(64)
+    const read = fs.readSync(fd, head, 0, 64, 0)
+    if (
+      read < 64 ||
+      head.readUInt32BE(0) !== 0x7f454c46 ||
+      head[4] !== 2 ||
+      head[5] !== 1 ||
+      head[6] !== 1 ||
+      ![2, 3].includes(head.readUInt16LE(16))
+    ) {
+      return {
+        ok: false,
+        code: 'shared_store_elf_invalid',
+        error: `只读共享 store Claude 不是有效的 Linux ELF64 可执行文件: ${filePath}`,
+      }
+    }
+    if (expectedArch === 'amd64' || expectedArch === 'arm64') {
+      const expectedMachine = expectedArch === 'arm64' ? 183 : 62
+      if (head.readUInt16LE(18) !== expectedMachine) {
+        return {
+          ok: false,
+          code: 'shared_store_arch_mismatch',
+          error: `只读共享 store Claude 架构与槽位 ${expectedArch} 不匹配: ${filePath}`,
+        }
+      }
+    }
+    return { ok: true }
+  } catch (err) {
+    return {
+      ok: false,
+      code: err?.code === 'ELOOP' ? 'shared_store_symlink_rejected' : 'shared_store_open_failed',
+      error: `无法打开只读共享 store Claude: ${err?.message || err}`,
+    }
+  } finally {
+    if (fd != null) fs.closeSync(fd)
   }
 }
 
-function pidAlive(pid) {
-  if (!pid) return false
+function isUnbundledCragManifest(dir) {
   try {
-    process.kill(pid, 0)
-    return true
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'))
+    return manifest?.officialClaude?.bundled === false
   } catch {
     return false
   }
 }
 
-function readPidFile(file) {
+function resolveSharedCragTreeDir(projectRoot, vm, storeRoot, slotArch) {
+  const installed = installedCragV2Root(projectRoot, vm)
+  if (installed && fs.existsSync(path.join(installed, 'manifest.json'))) return installed
+  const storeCurrent = resolveSharedStoreCragCurrentDir(storeRoot)
+  if (storeCurrent && fs.existsSync(path.join(storeCurrent, 'manifest.json'))) return storeCurrent
+  const legacyStoreCrag = path.join(storeRoot, 'crag')
+  if (fs.existsSync(path.join(legacyStoreCrag, 'manifest.json'))) return legacyStoreCrag
   try {
-    const n = Number(String(fs.readFileSync(file, 'utf8')).trim())
-    return Number.isInteger(n) && n > 0 ? n : 0
-  } catch {
-    return 0
-  }
-}
-
-export function readAuthLoginSession(projectRoot, vmId) {
-  const dir = authLoginSessionDir(projectRoot, vmId)
-  const status = readJson(path.join(dir, 'status.json'))
-  if (!status) return null
-  const ptyPid = readPidFile(path.join(dir, 'pty.pid'))
-  const alive = !!(ptyPid && pidAlive(ptyPid))
-  const expired = Number(status.expires_at || 0) && Date.now() > Number(status.expires_at)
-  return {
-    session_id: status.session_id || '',
-    vm_id: status.vm_id || vmId,
-    status: status.status || '',
-    auth_url: status.auth_url || '',
-    error: status.error || null,
-    code_fed: !!status.code_fed,
-    created_at: status.created_at || 0,
-    updated_at: status.updated_at || 0,
-    expires_at: status.expires_at || 0,
-    flavor: AUTH_LOGIN_FLAVOR,
-    source: AUTH_LOGIN_SOURCE,
-    alive,
-    expired: !!expired,
-  }
-}
-
-export function isPersistentAuthLoginSession(session, { force = false } = {}) {
-  if (force || !session) return false
-  return !!(session.alive && session.auth_url && !session.expired && session.status !== 'login_ready')
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-async function waitFor(fn, timeoutMs, intervalMs = 200) {
-  const start = Date.now()
-  while (Date.now() - start < timeoutMs) {
-    const value = fn()
-    if (value) return value
-    await sleep(intervalMs)
-  }
-  return null
-}
-
-/**
- * Official login may run only after the slot container is running and cli-node
- * is executable inside it. A local slot keeps that binary on the host home;
- * a cluster slot bakes it into the image, so the host file is not the check.
- * A seed file or a stopped container is not enough.
- */
-
-export async function assertAuthLoginReady(projectRoot, vm, { inspect = inspectContainer, cliExists = null } = {}) {
-  const vmId = vm?.id
-  if (!vmId || !projectRoot) throw fail('vm_required', 'vm_id required')
-  const host = slotHost(vm)
-  const name = containerName(vmId)
-  let inspected
-  if (host.bakedKernel) {
-    try {
-      const info = await inspectContainerOrNull(host.dockerApi(), name)
-      const state = info?.State || {}
-      inspected = info ? { running: state.Running === true && state.Restarting !== true } : null
-    } catch (err) {
-      throw fail('container_unreadable', err.message || '无法检查槽位容器')
-    }
-  } else {
-    inspected = inspect(name)
-  }
-  if (!inspected?.running) {
-    throw fail('container_not_ready', '容器尚未创建或未运行，请先完成容器创建再登录')
-  }
-  const cli = host.bakedKernel ? host.bins.cli : officialCcHostCli(officialCcHome(projectRoot, vmId))
-  const present = cliExists ? await cliExists(cli, vm) : host.bakedKernel ? true : fs.existsSync(cli)
-  if (!present) {
-    throw fail('cli_node_missing', 'cli-node 尚未安装，请先同步 wrap-cli')
-  }
-  return { container: name, cli }
-}
-
-export async function stopClaudeAuthLoginSession(projectRoot, vmId, { execDetach = execDetached } = {}) {
-  const dir = authLoginSessionDir(projectRoot, vmId)
-  const ptyPid = readPidFile(path.join(dir, 'pty.pid'))
-  const childPid = readPidFile(path.join(dir, 'child.pid'))
-  for (const pid of [ptyPid, childPid]) {
-    if (pid && pidAlive(pid)) {
-      try {
-        process.kill(pid, 'SIGTERM')
-      } catch {}
-    }
-  }
-  const vm = { ...(getVm(projectRoot, vmId) || {}), id: vmId }
-  try {
-    const connect = slotHost(vm).dockerApi()
-    const { Cmd, User } = slotExecCmd(vm, [
-      'sh',
-      '-lc',
-      `pkill -f '${CONTAINER_CLI_NODE_BIN} auth login' >/dev/null 2>&1 || true`,
-    ])
-    await execDetach(connect, containerName(vmId), Cmd, User ? { user: User } : {})
+    const packaged = cragV2PackageRoot(projectRoot, slotArch)
+    if (packaged && isUnbundledCragManifest(packaged)) return packaged
   } catch {}
-
-  const deadline = Date.now() + 3000
-  while (Date.now() < deadline) {
-    if (![ptyPid, childPid].some((pid) => pid && pidAlive(pid))) break
-    await sleep(50)
-  }
-  for (const pid of [ptyPid, childPid]) {
-    if (pid && pidAlive(pid)) {
-      try {
-        process.kill(pid, 'SIGKILL')
-      } catch {}
-    }
-  }
-  for (const name of ['code.inbox', 'credential.json', 'pty.pid', 'child.pid', 'pty.out', 'status.json']) {
-    try {
-      fs.unlinkSync(path.join(dir, name))
-    } catch {}
-  }
-  return { ok: true }
+  return ''
 }
 
-function loginEnv(vm) {
-  const locale = vm.locale || vm.fingerprint?.locale || 'en_US.UTF-8'
-  const tz = vm.timezone || vm.fingerprint?.timezone || 'UTC'
-  return [
-    'HOME=/home/kincli',
-    'TMPDIR=/home/kincli/.cache/tmp',
-    'CLAUDE_CONFIG_DIR=/home/kincli/.claude',
-    'KERNEL_CONFIG=/run/kin/kernel.json',
-    `TZ=${tz}`,
-    `LANG=${locale}`,
-    `LC_ALL=${locale}`,
-    'PATH=/home/kincli/.local/bin:/usr/bin:/bin',
-    'CLAUDE_CODE_HOST_REFRESH=1',
-    `CLAUDE_CODE_VERSION=${OFFICIAL_CLI_VERSION}`,
-    'USER_TYPE=external',
-    // The slot cli-node guard spares this host-run official login.
-    'KIN_AUTH_LOGIN=1',
-    'CLAUDE_CODE_USE_BEDROCK=0',
-    'CLAUDE_CODE_USE_VERTEX=0',
-    'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0',
-    'DISABLE_TELEMETRY=1',
-    'DO_NOT_TRACK=1',
-    'ANTHROPIC_BASE_URL=',
-    'ANTHROPIC_API_KEY=',
-    'ANTHROPIC_AUTH_TOKEN=',
-    'CLAUDE_CODE_OAUTH_TOKEN=',
-    'CLAUDE_CODE_OAUTH_REFRESH_TOKEN=',
-    'TERM=xterm-256color',
-    'COLUMNS=220',
-    'LINES=40',
-  ]
+function verifySharedStoreAuthClaude(projectRoot, vm, opts = null) {
+  const storeRoot = resolveHostSharedStoreDir(projectRoot, opts)
+  if (!storeRoot) {
+    throw fail('shared_store_missing', 'custom-os 模式缺少只读共享 store 根目录配置')
+  }
+  const claudeDir = path.join(storeRoot, 'claude')
+  const versionsDir = path.join(claudeDir, 'versions')
+  const currentLink = path.join(claudeDir, 'current')
+
+  let linkStat
+  try {
+    linkStat = fs.lstatSync(currentLink)
+  } catch {
+    throw fail('shared_store_claude_missing', `只读共享 store 缺少 ${currentLink}`)
+  }
+  if (!linkStat.isSymbolicLink()) {
+    throw fail('shared_store_current_invalid', '只读共享 store claude/current 必须是相对符号链接')
+  }
+  const rawTarget = fs.readlinkSync(currentLink).replaceAll('\\', '/')
+  const match = SHARED_CURRENT_TARGET_RE.exec(rawTarget)
+  if (!match) {
+    throw fail('shared_store_current_invalid', `只读共享 store claude/current 目标非法: ${rawTarget}`)
+  }
+
+  const requireReadOnly = opts?.requireReadOnlyExternal ?? process.platform !== 'win32'
+  const resolvedBin = path.join(versionsDir, match[1], 'claude')
+  const pathCheck = validateReadOnlyNoFollowPath(resolvedBin, versionsDir, {
+    requireExecutable: true,
+    requireNotWritable: requireReadOnly,
+  })
+  if (!pathCheck.ok) throw fail(pathCheck.code, pathCheck.error)
+
+  const slotArch = cragSlotArch(projectRoot, vm)
+  const elfCheck = verifyElf64ArchFast(pathCheck.path, slotArch)
+  if (!elfCheck.ok) throw fail(elfCheck.code, elfCheck.error)
+
+  const cragTree = resolveSharedCragTreeDir(projectRoot, vm, storeRoot, slotArch)
+  if (cragTree) {
+    const verified = verifyCragV2Tree(cragTree, {
+      arch: slotArch,
+      allowPreviousClaude: true,
+      allowUnbundledStore: true,
+      sharedClaudeStoreRoot: storeRoot,
+      requireReadOnlyExternal: requireReadOnly,
+    })
+    if (!verified.ok) throw fail(verified.code, verified.error)
+  }
+
+  return { storeRoot, version: match[1], binaryPath: pathCheck.path }
 }
 
-export async function startClaudeAuthLoginSession({
-  vm,
-  projectRoot,
-  routing,
-  force = false,
-  inspect = inspectContainer,
-  prepare = prepareSlotOAuth,
-} = {}) {
-  const vmId = vm?.id
-  if (!vmId || !projectRoot) throw fail('vm_required', 'vm_id required')
-  const fake = process.env.KIN_FAKE_SESSION_OAUTH === '1' || process.env.KIN_FAKE_SESSION_OAUTH === 'true'
-  if (!fake) {
-    const prepared = await prepare({ exec: slotExec(projectRoot, vm), projectRoot, routing })
-    vm = prepared.exec.vm
-  }
-  await assertAuthLoginReady(projectRoot, vm, { inspect })
-  if (fake) {
-    return {
-      session_id: 'fake-auth-login',
-      auth_url: 'https://claude.com/cai/oauth/authorize?code=true&fake=auth-login',
-      expires_at: Date.now() + AUTH_LOGIN_SESSION_TTL_MS,
-      vm_id: vmId,
-      flavor: AUTH_LOGIN_FLAVOR,
-      source: AUTH_LOGIN_SOURCE,
-    }
-  }
-  const existing = readAuthLoginSession(projectRoot, vmId)
-  if (isPersistentAuthLoginSession(existing, { force })) {
-    return {
-      session_id: existing.session_id,
-      auth_url: existing.auth_url,
-      expires_at: existing.expires_at,
-      vm_id: vmId,
-      flavor: AUTH_LOGIN_FLAVOR,
-      source: AUTH_LOGIN_SOURCE,
-      reused: true,
-    }
-  }
-  await stopClaudeAuthLoginSession(projectRoot, vmId)
-  const dir = authLoginSessionDir(projectRoot, vmId)
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const sessionId = crypto.randomBytes(16).toString('hex')
-  const createdAt = Date.now()
-  const expiresAt = createdAt + AUTH_LOGIN_SESSION_TTL_MS
+/** Login and operations select the same native CLI, never a PATH alias. */
+export function resolveAuthLoginClaude(vm, opts = null) {
   const host = slotHost(vm)
-  const user = host.execUser(vm)
-  const [uid, gid] = user.split(':')
-  const dockerEnv = host.dockerEnv()
-  const ptyScript = path.join(scriptsDir(), 'claude-auth-login-pty.py')
-  const execArgv = slotExecArgv(vm, [host.bins.cli, 'auth', 'login'], {
-    user,
-    env: loginEnv(vm),
-    workdir: '/home/kincli',
-    interactive: true,
-    tty: true,
-  })
-  const child = spawn('python3', [ptyScript], {
-    env: {
-      ...(dockerEnv?.DOCKER_HOST ? { DOCKER_HOST: dockerEnv.DOCKER_HOST } : {}),
-      PATH: process.env.PATH || '/usr/bin:/bin',
-      HOME: process.env.HOME || '/root',
-      LANG: vm.locale || vm.fingerprint?.locale || 'en_US.UTF-8',
-      LC_ALL: vm.locale || vm.fingerprint?.locale || 'en_US.UTF-8',
-      TZ: vm.timezone || vm.fingerprint?.timezone || 'UTC',
-      TERM: 'xterm-256color',
-      KIN_CONTAINER: containerName(vmId),
-      KIN_UID: uid,
-      KIN_GID: gid,
-      KIN_CLI_BIN: host.bins.cli,
-      KIN_SESSION_DIR: dir,
-      KIN_CREDENTIAL_FILE: path.join(officialCcHome(projectRoot, vmId), '.claude', '.credentials.json'),
-      KIN_SESSION_ID: sessionId,
-      KIN_VM_ID: vmId,
-      KIN_CREATED_AT: String(createdAt),
-      KIN_EXPIRES_AT: String(expiresAt),
-      KIN_SESSION_TTL_MS: String(AUTH_LOGIN_SESSION_TTL_MS),
-      KIN_DOCKER_ARGV: JSON.stringify(execArgv),
-      KIN_CREDENTIAL_ARGV: JSON.stringify(
-        slotExecArgv(
-          vm,
-          [
-            'sh',
-            '-c',
-            'f=/home/kincli/.claude/credentials.json; [ -f "$f" ] && [ ! -L "$f" ] && dd if="$f" iflag=nofollow,nonblock bs=65536 count=16 status=none',
-          ],
-          { user },
-        ),
-      ),
-    },
-    detached: true,
-    stdio: 'ignore',
-  })
-  child.unref()
-  const found = await waitFor(() => {
-    const s = readAuthLoginSession(projectRoot, vmId)
-    if (Number(s?.updated_at || 0) < createdAt) return null
-    if (s?.error && (s.status === 'error' || s.status === 'exited')) throw fail('auth_login_failed', s.error)
-    return s?.auth_url ? s : null
-  }, URL_WAIT_MS)
-  if (!found?.auth_url) {
-    const s = readAuthLoginSession(projectRoot, vmId)
-    throw fail('auth_login_url_timeout', s?.error || '槽内 claude auth login 未给出授权链接')
+  return resolveActiveCragClaude(opts?.projectRoot || '', vm, {
+    ...(opts && typeof opts === 'object' ? opts : {}),
+    bakedKernel: host.bakedKernel,
+  }).bin
+}
+
+/** Stage a complete package without selecting CRAG as the slot's inference engine. */
+export function stageBundledAuthClaude(projectRoot, vm, opts = null) {
+  if (slotHost(vm).bakedKernel) return
+  if (usesCustomOsSharedStore(vm, opts)) {
+    verifySharedStoreAuthClaude(projectRoot, vm, opts)
+    return
   }
+  const slotArch = cragSlotArch(projectRoot, vm)
+  const installed = installedCragV2Root(projectRoot, vm)
+  if (installed && fs.existsSync(path.join(installed, 'manifest.json'))) {
+    const verified = verifyCragV2Tree(installed, { arch: slotArch, allowPreviousClaude: true })
+    if (!verified.ok) throw fail(verified.code, verified.error)
+    return
+  }
+  // Older login sessions copied only Claude into this directory. Complete that
+  // tree even when the executable exists, so license reads can verify it.
+  const staged = materializeCragV2(projectRoot, vm, { select: false })
+  if (!staged.ok) throw fail(staged.code, staged.error)
+}
+
+export async function assertAuthLoginReady(
+  projectRoot,
+  vm,
+  { inspect = inspectContainer, cliExists = null, ...storeOpts } = {},
+) {
+  const host = slotHost(vm)
+  const container = slotExecContainer(vm)
+  let running
+  if (host.bakedKernel) {
+    const info = await inspectContainerOrNull(host.dockerApi(), container)
+    running = info?.State?.Running === true && info.State.Restarting !== true
+  } else {
+    running = inspect(container)?.running
+  }
+  if (!running) throw fail('container_not_ready', '虚拟机尚未运行，请先启动再打开终端')
+
+  stageBundledAuthClaude(projectRoot, vm, storeOpts)
+  const bin = resolveAuthLoginClaude(vm, { ...storeOpts, projectRoot })
+  const { Cmd, User } = slotExecCmd(vm, ['sh', '-c', 'test -f "$1" && test -x "$1"', 'auth-cli', bin], {
+    user: host.execUser(vm),
+  })
+  const present = cliExists
+    ? await cliExists(bin, vm)
+    : (await execCapture(host.dockerApi(), container, Cmd, { user: User, timeoutMs: 30_000 })).exitCode === 0
+  if (!present) throw fail('claude_cli_missing', 'CRAG 包内原生 Claude Code 不存在或不可执行，请先同步客户端')
+  return bin
+}
+
+export function nativeLoginLaunch(bin, configDir) {
   return {
-    session_id: found.session_id || sessionId,
-    auth_url: found.auth_url,
-    expires_at: found.expires_at || expiresAt,
-    vm_id: vmId,
-    flavor: AUTH_LOGIN_FLAVOR,
-    source: AUTH_LOGIN_SOURCE,
-    reused: false,
+    // A private config directory prevents failed or cancelled login from overwriting the active grant.
+    cmd: [
+      '/bin/sh',
+      '-c',
+      // User-paced: no wall clock on the login itself. The panel's 180 s commit
+      // deadline covers the credential write, and closing the terminal ends it.
+      'umask 077; mkdir -- "$CLAUDE_CONFIG_DIR" || exit; ' + '"$1" auth login && : > "$CLAUDE_CONFIG_DIR/complete"',
+      'auth-login',
+      bin,
+    ],
+    env: [
+      `CLAUDE_CONFIG_DIR=${configDir}`,
+      'KIN_AUTH_LOGIN=1',
+      'BROWSER=true',
+      'CLAUDE_CODE_FULL_SIGN_IN_LINK=1',
+      'CLAUDE_CODE_USE_BEDROCK=0',
+      'CLAUDE_CODE_USE_VERTEX=0',
+      'CLAUDE_CODE_USE_FOUNDRY=0',
+      'ANTHROPIC_BASE_URL=',
+      'ANTHROPIC_API_KEY=',
+      'ANTHROPIC_AUTH_TOKEN=',
+      'CLAUDE_CODE_OAUTH_TOKEN=',
+      'CLAUDE_CODE_OAUTH_REFRESH_TOKEN=',
+    ],
   }
 }
 
-function scopeText(oauth) {
-  if (Array.isArray(oauth?.scopes) && oauth.scopes.length) return oauth.scopes.filter(Boolean).join(' ')
-  return String(oauth?.scope || '').trim()
+export async function readNativeLoginOauth(run, configDir) {
+  const result = await run([
+    '/bin/sh',
+    '-c',
+    'read_json() { [ -f "$1" ] && dd if="$1" iflag=nofollow,nonblock bs=65537 count=1 status=none; }; ' +
+      '[ ! -L "$1" ] && [ -f "$1/complete" ] && read_json "$1/.credentials.json" || exit 1; ' +
+      'printf "\\n\\036\\n"; if [ -f "$1/.claude.json" ]; then read_json "$1/.claude.json"; fi',
+    'native-oauth-result',
+    configDir,
+  ])
+  let doc
+  let profile
+  if (result.exitCode === 0) {
+    const [credential, settings] = result.stdout.split('\x1e')
+    try {
+      doc = JSON.parse(credential)
+      profile = settings?.trim() ? JSON.parse(settings)?.oauthAccount : null
+    } catch {
+      throw fail('auth_login_incomplete', '无法读取原生 Claude Code 写入的授权凭证')
+    }
+  }
+  return officialLoginCredentialToOauth(doc, profile)
 }
 
-/** Full OAuth written by official login. Setup-token oats and refresh-less grants are not this flow. */
-export function officialLoginCredentialToOauth(doc, extra = {}) {
-  const oauth = doc?.claudeAiOauth && typeof doc.claudeAiOauth === 'object' ? doc.claudeAiOauth : doc || {}
+/** Full OAuth written by official login, not an inference-only setup token. */
+export function officialLoginCredentialToOauth(doc, profile) {
+  const oauth = doc?.claudeAiOauth ?? doc ?? {}
   const access = String(oauth.accessToken || oauth.access_token || '').trim()
   const refresh = String(oauth.refreshToken || oauth.refresh_token || '').trim()
-  const scope = scopeText(oauth)
-  const inferenceOnly = scope && !/\buser:profile\b/.test(scope) && /\buser:inference\b/.test(scope)
-  if (!access || !refresh || inferenceOnly) {
-    throw fail('auth_login_incomplete', '官方登录未写入完整 OAuth（需要 access、refresh 和 user:profile）')
-  }
-  if (!/\buser:profile\b/.test(scope) || !/\buser:inference\b/.test(scope)) {
-    throw fail('auth_login_scope', '官方登录没有拿到完整 OAuth scope')
+  if (!access || !refresh) throw fail('auth_login_incomplete', '官方登录未写入完整 OAuth 凭证')
+  const scopes = Array.isArray(oauth.scopes)
+    ? oauth.scopes
+    : String(oauth.scope || '')
+        .trim()
+        .split(/\s+/)
+  if (!scopes.includes('user:profile') || !scopes.includes('user:inference')) {
+    throw fail('auth_login_scope', '官方登录没有拿到完整 OAuth 权限')
   }
   const expiresAt = Number(oauth.expiresAt || oauth.expires_at || 0)
-  const expiresIn = expiresAt > Date.now() ? Math.floor((expiresAt - Date.now()) / 1000) : 0
+  const expiryMs = expiresAt < 10_000_000_000 ? expiresAt * 1000 : expiresAt
+  if (!Number.isFinite(expiryMs) || expiryMs <= Date.now()) {
+    throw fail('auth_login_expired', '官方登录未写入有效期内的 OAuth 凭证')
+  }
   const identity = flattenOauthIdentity({
     ...oauth,
-    email: oauth.email || oauth.emailAddress || oauth.email_address,
-    account_uuid: oauth.accountUuid || oauth.account_uuid,
-    org_uuid: oauth.orgUuid || oauth.org_uuid,
+    email: profile?.emailAddress || oauth.email || oauth.emailAddress || oauth.email_address,
+    account_uuid: profile?.accountUuid || oauth.accountUuid || oauth.account_uuid,
+    org_uuid: profile?.organizationUuid || oauth.orgUuid || oauth.org_uuid,
     subscription_type: oauth.subscriptionType || oauth.subscription_type,
+    rate_limit_tier: oauth.rateLimitTier || oauth.rate_limit_tier,
   })
   return {
     access_token: access,
     refresh_token: refresh,
     token_type: 'Bearer',
-    expires_in: expiresIn,
-    expires_at: expiresAt ? Math.floor(expiresAt / 1000) : null,
-    scope,
-    email: identity.email,
-    email_address: identity.email,
-    account_uuid: identity.account_uuid,
-    org_uuid: identity.org_uuid,
-    subscription_type: identity.subscription_type,
+    expires_at: Math.floor(expiryMs / 1000),
+    scope: scopes.join(' '),
+    ...identity,
     type: 'oauth',
     mode: 'oauth',
     source: AUTH_LOGIN_SOURCE,
     flavor: AUTH_LOGIN_FLAVOR,
-    ...extra,
   }
-}
-
-function readLoginCredential(file) {
-  const doc = readJson(file)
-  if (!doc) return null
-  try {
-    return officialLoginCredentialToOauth(doc)
-  } catch (err) {
-    if (err.code === 'auth_login_incomplete') return null
-    throw err
-  }
-}
-
-export async function completeClaudeAuthLogin({ projectRoot, vmId, sessionId, code } = {}) {
-  const raw = String(code || '').trim()
-  if (!raw) throw fail('code_required', '请粘贴授权码（含 # 后半段）')
-  if (process.env.KIN_FAKE_SESSION_OAUTH === '1' || process.env.KIN_FAKE_SESSION_OAUTH === 'true') {
-    return officialLoginCredentialToOauth({
-      claudeAiOauth: {
-        accessToken: 'sk-ant-oat01-FAKE-AUTH-URL',
-        refreshToken: 'sk-ant-ort01-' + 'R'.repeat(24),
-        expiresAt: Date.now() + 8 * 3600 * 1000,
-        scopes: FULL_OAUTH_SCOPE.split(' '),
-        email: 'fake-oauth@kin.test',
-        accountUuid: 'acct-fake-auth-login',
-        orgUuid: 'org-fake-auth-login',
-        subscriptionType: 'pro',
-      },
-    })
-  }
-  const session = readAuthLoginSession(projectRoot, vmId)
-  if (!session?.alive || session.expired) {
-    throw fail('session_expired', '官方登录会话不存在或已过期，请重新生成授权链接')
-  }
-  if (sessionId && session.session_id && session.session_id !== String(sessionId)) {
-    throw fail('session_vm_mismatch', '授权会话与当前虚拟机不匹配')
-  }
-  const dir = authLoginSessionDir(projectRoot, vmId)
-  const credFile = path.join(dir, 'credential.json')
-  if (session.status === 'login_ready') {
-    const ready = readLoginCredential(credFile)
-    if (ready) {
-      await stopClaudeAuthLoginSession(projectRoot, vmId)
-      return ready
-    }
-  }
-  const fedAt = Date.now()
-  const statusPath = path.join(dir, 'status.json')
-  const prev = readJson(statusPath) || {}
-  fs.writeFileSync(
-    statusPath,
-    JSON.stringify({
-      ...prev,
-      status: 'code_fed',
-      error: null,
-      code_fed: true,
-      updated_at: fedAt,
-    }) + '\n',
-    { encoding: 'utf8', mode: 0o600 },
-  )
-  fs.writeFileSync(path.join(dir, 'code.inbox'), raw + '\n', { mode: 0o600 })
-  const credential = await waitFor(
-    () => {
-      const s = readAuthLoginSession(projectRoot, vmId)
-      if (s?.error && Number(s.updated_at || 0) > fedAt) {
-        throw fail(s.status === 'error' ? 'auth_login_oauth_failed' : 'auth_login_invalid_code', s.error)
-      }
-      if (s?.status !== 'login_ready') return null
-      return readLoginCredential(credFile)
-    },
-    TOKEN_WAIT_MS,
-    300,
-  )
-  if (!credential) {
-    const s = readAuthLoginSession(projectRoot, vmId)
-    throw fail(
-      'auth_login_timeout',
-      s?.error || '官方 CLI 未完成换票。请再打开当前链接粘贴完整授权码（含 # 后半段），不要重新生成',
-    )
-  }
-  await stopClaudeAuthLoginSession(projectRoot, vmId)
-  return credential
 }

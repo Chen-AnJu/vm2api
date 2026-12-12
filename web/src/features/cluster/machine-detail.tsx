@@ -2,6 +2,7 @@ import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { isHostRuntimeVm, slotDisplayTitle } from '@/lib/vm-kind'
 import { proxyHostLabel } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { StatusMark } from '@/components/status-mark'
@@ -12,6 +13,7 @@ import {
   gib,
   gibFloor,
   memoryBytes,
+  removeNodeHint,
   slotStatusTone,
   type ClusterMachine,
 } from '@/features/cluster/model'
@@ -132,6 +134,7 @@ const SLOT_GRID =
   'grid-cols-[minmax(150px,1.3fr)_minmax(52px,.5fr)_minmax(44px,.45fr)_minmax(130px,1.3fr)_minmax(130px,1.2fr)_minmax(130px,1.2fr)_minmax(40px,.4fr)_minmax(72px,.7fr)_minmax(80px,.7fr)]'
 
 function memText(vm: Vm): string {
+  if (isHostRuntimeVm(vm)) return '宿主机'
   const b = memoryBytes(vm.machine?.memory)
   return b == null ? '—' : `${gib(b, b % 1024 ** 3 === 0 ? 0 : 1)}G`
 }
@@ -185,7 +188,7 @@ function SlotTable({
             '出口',
             '状态',
             '在途',
-            '今日',
+            '今日花费 · 北京时间',
             '操作',
           ].map((h, i) => (
             <div
@@ -219,7 +222,7 @@ function SlotTable({
                       : vm.name || vm.id
                   }
                 >
-                  {vm.name || vm.id}
+                  {slotDisplayTitle(vm)}
                 </Link>
                 <ActiveVmBadge vm={vm} />
               </div>
@@ -260,11 +263,15 @@ function SlotTable({
                   <Button
                     variant='ghost'
                     size='sm'
-                    disabled={!vm.node_id || vm.runtime_type !== 'kvm'}
+                    disabled={vm.runtime_type !== 'kvm'}
                     title={
-                      !vm.node_id || vm.runtime_type !== 'kvm'
-                        ? '首版仅支持远程 Linux KVM 槽'
-                        : '迁移到其他节点，或在原节点扩内存'
+                      isHostRuntimeVm(vm)
+                        ? '宿主机服务槽无需迁移 / 扩容'
+                        : vm.runtime_type !== 'kvm'
+                          ? '仅支持 KVM 槽'
+                          : vm.node_id
+                            ? '迁移到其他节点，或在原节点扩内存'
+                            : '本机槽原地扩内存'
                     }
                     onClick={() => onMigrate(vm)}
                   >
@@ -433,11 +440,7 @@ export function MachineDetail({
                 variant='ghost'
                 className='h-7 px-2.5 text-xs text-[color:var(--status-bad)] hover:bg-[color:var(--status-bad-bg)] hover:text-[color:var(--status-bad)]'
                 disabled={m.slots.length > 0}
-                title={
-                  m.slots.length
-                    ? `这台上还有 ${m.slots.length} 个槽，先删掉或挪走才能移除`
-                    : '断开 SSH、删除本地凭证与 Docker 桥；远端容器保持运行'
-                }
+                title={removeNodeHint(m)}
                 onClick={() => onRemove(m)}
               >
                 移除节点

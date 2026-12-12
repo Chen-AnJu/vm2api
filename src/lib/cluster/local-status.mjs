@@ -12,7 +12,7 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import { dockerInfo, dockerJson, localDocker } from './docker-remote.mjs'
-import { diskFigures } from './node-host.mjs'
+import { computeCpuPctDelta, diskFigures, parseProcMeminfo, parseProcStatCpu } from './node-host.mjs'
 import { execCollect } from './ssh-link.mjs'
 import { readRoutingConfigFile } from '../core/config.mjs'
 import { probeLocalKvm } from '../vm/kvm-host.mjs'
@@ -127,6 +127,92 @@ async function slotContainersMemory(docker, slots) {
   return reads.some((v) => v == null) ? null : reads.reduce((sum, v) => sum + v, 0)
 }
 
+let prevLocalCpuSample = null
+let lastLocalCpuPct = null
+
+if (process.platform === 'linux') {
+  try {
+    prevLocalCpuSample = parseProcStatCpu(fs.readFileSync('/proc/stat', 'utf8'))
+  } catch {}
+}
+
+/**
+ * Local host CPU + memory figures aligned with `node-host.mjs` and `/proc`:
+ * - CPU uses `/proc/stat` busy/total delta when available (not `load1 / cores`).
+ * - Memory uses `/proc/meminfo` `MemAvailable` on Linux (not `os.freemem()`).
+ */
+export function readLocalHostStats({
+  platform = process.platform,
+  readMeminfo = () => fs.readFileSync('/proc/meminfo', 'utf8'),
+  readStat = () => fs.readFileSync('/proc/stat', 'utf8'),
+  loadavgFn = () => os.loadavg(),
+  cpusFn = () => os.cpus(),
+  totalmemFn = () => os.totalmem(),
+  freememFn = () => os.freemem(),
+  prevCpu,
+} = {}) {
+  const cpus = cpusFn() || []
+  const n = cpus.length || 1
+  const [load1 = 0, load5 = 0, load15 = 0] = loadavgFn() || []
+
+  let cpuPct = null
+  if (platform === 'linux') {
+    try {
+      const curr = parseProcStatCpu(readStat())
+      if (curr) {
+        const baseline = prevCpu !== undefined ? prevCpu : prevLocalCpuSample
+        const deltaPct = computeCpuPctDelta(baseline, curr)
+        if (deltaPct != null) {
+          cpuPct = deltaPct
+          if (prevCpu === undefined) lastLocalCpuPct = deltaPct
+        } else if (prevCpu === undefined && lastLocalCpuPct != null) {
+          cpuPct = lastLocalCpuPct
+        } else {
+          cpuPct = Math.round(Math.min(1000, Math.max(0, ((curr.total - curr.idle) / curr.total) * 1000))) / 10
+        }
+        if (prevCpu === undefined) prevLocalCpuSample = curr
+      }
+    } catch {}
+  }
+  if (cpuPct == null) {
+    cpuPct = Math.round(Math.min(1000, Math.max(0, (load1 / n) * 1000))) / 10
+  }
+
+  let memTotal = null
+  let memFree = null
+  let memUsed = null
+  let memPct = null
+  if (platform === 'linux') {
+    try {
+      const parsed = parseProcMeminfo(readMeminfo())
+      if (parsed) {
+        memTotal = parsed.total
+        memFree = parsed.available
+        memUsed = parsed.used
+        memPct = parsed.pct
+      }
+    } catch {}
+  }
+  if (memTotal == null) {
+    memTotal = totalmemFn()
+    memFree = freememFn()
+    memUsed = Math.max(0, memTotal - memFree)
+    memPct = memTotal ? Math.round((memUsed / memTotal) * 1000) / 10 : 0
+  }
+
+  return {
+    cpu_count: n,
+    load1,
+    load5,
+    load15,
+    cpu_pct: cpuPct,
+    mem_total: memTotal,
+    mem_free: memFree,
+    mem_used: memUsed,
+    mem_pct: memPct,
+  }
+}
+
 /** Disk holding the control plane's data (the host's own filesystem, not the container layer). */
 export function localDisk(dir = process.env.KIN_DATA_DIR || process.cwd()) {
   try {
@@ -135,6 +221,59 @@ export function localDisk(dir = process.env.KIN_DATA_DIR || process.cwd()) {
   } catch {
     return diskFigures(null)
   }
+}
+
+// mountinfo escapes space, tab, newline and backslash in paths as \ooo octal (e.g. `\040`).
+const unescapeMountinfo = (v) => v?.replace(/\\([0-7]{3})/g, (_, oct) => String.fromCharCode(Number.parseInt(oct, 8)))
+
+/**
+ * Every real block-device mount visible to the control plane. A container sees
+ * its host disks through /proc/self/mountinfo (bind mounts included), so this
+ * finds both the root disk and a second data disk without spawning `df`.
+ * Returns [] on non-Linux or when mountinfo is unreadable; localDisk() stays
+ * the single-disk fallback and is not changed. The options exist for tests.
+ */
+export function localDisks({
+  platform = process.platform,
+  readMountinfo = () => fs.readFileSync('/proc/self/mountinfo', 'utf8'),
+  statfs = fs.statfsSync,
+} = {}) {
+  if (platform !== 'linux') return []
+  let lines
+  try {
+    lines = readMountinfo().split('\n')
+  } catch {
+    return []
+  }
+  const seen = new Set()
+  const disks = []
+  for (const line of lines) {
+    const sep = line.indexOf(' - ')
+    if (sep < 0) continue
+    const preFields = line.slice(0, sep).trim().split(/\s+/)
+    const mount = unescapeMountinfo(preFields[4])
+    const mountOpts = String(preFields[5] || '').split(',')
+    const [fstype, rawSource] = line
+      .slice(sep + 3)
+      .trim()
+      .split(/\s+/)
+    const source = unescapeMountinfo(rawSource)
+    if (!mount || !source || !source.startsWith('/dev/')) continue
+    if (/^\/dev\/(loop\d+|sr\d+|cdrom|fd\d+)/.test(source)) continue
+    if (mount === '/boot' || mount === '/boot/efi') continue
+    if (mount !== '/' && mountOpts.includes('ro')) continue
+    if (/^(tmpfs|overlay|devtmpfs|proc|sysfs|cgroup2|squashfs|iso9660|udf|eromfs|cramfs)$/.test(fstype)) continue
+    if (seen.has(source)) continue
+    seen.add(source)
+    try {
+      const st = statfs(mount)
+      const fig = diskFigures(st.blocks * st.bsize, (st.blocks - st.bfree) * st.bsize, st.bavail * st.bsize)
+      if (fig.disk_total != null) {
+        disks.push({ device: source, mount, total: fig.disk_total, used: fig.disk_used, pct: fig.disk_pct })
+      }
+    } catch {}
+  }
+  return disks
 }
 
 /**
@@ -181,5 +320,13 @@ export async function collectLocalStatus({ listen, containerName, observer, dock
     probeLocalKvm({ routing: probeRouting }),
   ])
   const nat = await natStatus({ observer, control, addresses })
-  return { checked_at: new Date().toISOString(), control, nat, docker: dockerStatus, kvm, disk: localDisk() }
+  return {
+    checked_at: new Date().toISOString(),
+    control,
+    nat,
+    docker: dockerStatus,
+    kvm,
+    disk: localDisk(),
+    disks: localDisks(),
+  }
 }

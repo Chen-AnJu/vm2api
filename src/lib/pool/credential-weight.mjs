@@ -26,7 +26,25 @@ export function manualScheduleLevelOf(vm) {
   return normalizedManualLevel(vm?.policy?.priority)
 }
 
-export function automaticScheduleLevel(resetAt, now = Date.now()) {
+/**
+ * `routing.pool.reset_priority`: when on (default), an auto-level slot rises
+ * one level per day closer to its weekly reset, so slots about to reset are
+ * drained first. When off, every auto-level slot sits on one level and the
+ * balanced ranking (occupancy, headroom) spreads load evenly. Manual levels
+ * apply either way. The pool scheduler sets this on load and hot reload.
+ */
+let resetPriorityEnabled = true
+
+export function setResetPriorityEnabled(enabled) {
+  resetPriorityEnabled = enabled !== false
+}
+
+export function resetPriorityIsEnabled() {
+  return resetPriorityEnabled
+}
+
+export function automaticScheduleLevel(resetAt, now = Date.now(), { resetPriority = resetPriorityEnabled } = {}) {
+  if (!resetPriority) return MIN_LEVEL
   const resetMs = parseResetMs(resetAt)
   if (!Number.isFinite(resetMs) || resetMs <= now) return MIN_LEVEL
   const fullDaysRemaining = Math.floor((resetMs - now) / DAY_MS)
@@ -43,15 +61,40 @@ export function weeklyResetAt(unified = {}, now = Date.now()) {
   return parseResetMs(officialReset) > now ? officialReset : null
 }
 
+/**
+ * Resolve the effective future weekly (`7d`) reset timestamp for a VM across all
+ * authoritative and fallback sources:
+ *   1. `weeklyResetAt(unified, now)` (passive headers / official usage)
+ *   2. Direct `unified['7d']` reset fields (for snapshots lacking `unified.source`)
+ *   3. `vm.reset_7d`
+ *   4. `liveReset7dMs` from Rust `kin-scheduler` `/internal/v1/live` (embedded dataplane SSOT)
+ */
+export function resolveVmWeeklyResetAt({ vm = null, unified = {}, liveReset7dMs = null, now = Date.now() } = {}) {
+  const fromUnified = weeklyResetAt(unified, now)
+  if (fromUnified != null) return fromUnified
+
+  const candidates = [
+    unified?.['7d']?.reset ?? unified?.['7d']?.resets_at ?? null,
+    vm?.reset_7d ?? null,
+    liveReset7dMs ?? null,
+  ]
+  for (const candidate of candidates) {
+    const ms = parseResetMs(candidate)
+    if (Number.isFinite(ms) && ms > now) return candidate
+  }
+  return null
+}
+
 export function resolveCredentialScheduleLevel({
   vm = null,
   manualLevel,
   unified = {},
   resetAt,
   now = Date.now(),
+  resetPriority = resetPriorityEnabled,
 } = {}) {
   const manual = manualLevel === undefined ? manualScheduleLevelOf(vm) : normalizedManualLevel(manualLevel)
   if (manual != null) return { level: manual, mode: 'manual' }
   const effectiveReset = resetAt === undefined ? weeklyResetAt(unified, now) : resetAt
-  return { level: automaticScheduleLevel(effectiveReset, now), mode: 'auto' }
+  return { level: automaticScheduleLevel(effectiveReset, now, { resetPriority }), mode: 'auto' }
 }

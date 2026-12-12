@@ -1,6 +1,11 @@
+import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { getVm, listVms, markUnschedulable, migrateVmSchedule } from '../vm/vm-registry.mjs'
+import { getDb, getPgPool, isDbOpen } from '../db/database.mjs'
+import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
+import { effectiveSlotCount } from '../vm/slot-capacity.mjs'
+import { getVm, listVms, migrateVmSchedule } from '../vm/vm-registry.mjs'
 import { vmCliHomePath, vmJsonPath } from '../vm/execution-context.mjs'
+import { checkCragLicense } from '../vm/crag-license.mjs'
 import {
   expiresAtToMs,
   hasRefreshPresence,
@@ -8,79 +13,72 @@ import {
   mirrorWorkerCredentialsToVm,
   markVmAuthCooldown,
   clearVmAuthCooldown,
+  clearRecoverableVmCooldown,
   markVmRestriction,
   clearVmQuotaRestriction,
 } from '../oauth/oauth-credentials.mjs'
-import { FABLE_FAMILY_KEY, isFableModel, modelCooldownKeys } from './upstream-error-policy.mjs'
+import { isAuthCooldownReason } from './schedule-eligibility.mjs'
 import {
-  evaluateCredentialEligibility,
-  evaluateSlotGate,
-  evaluateProxySync,
-  slotHasBoundProxy,
-  isCredentialRuntimeBlocked,
-  isAuthCooldownReason,
-  isLeftoverGrantRevokeRuntime,
-  viewRuntimeWithoutLeftoverRevoke,
-} from './schedule-eligibility.mjs'
-import {
-  budgetHeadroom,
   evaluateAccount,
   isAccountRestrictionReason,
   isLeftoverQuotaScheduleOff,
   isQuotaWindowReason,
 } from './availability.mjs'
-import { listQuotaFromHeaders } from './quota-window.mjs'
+import { isLiftedNoResetReject, listQuotaFromHeaders, noResetRejectExpired } from './quota-window.mjs'
 import { hardBlockOf } from './rate-limit-service.mjs'
 import { unitCircuit } from './unit-circuit.mjs'
-import { isSlotProxyDesynced, readWorkerProxyEndpoint, readWorkerEgressMode } from '../vm/vm-runtime.mjs'
-import { splitBlocksModel } from './weekly-split.mjs'
-import { slotAllowsModel } from './slot-model-gate.mjs'
+import { validateDailySessionGatePatch } from './daily-session-gate.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
-import { detectInboundPlatform } from '../protocol/platform-detect.mjs'
-import { resolveCredentialScheduleLevel } from './credential-weight.mjs'
-import { PLATFORM_SCOPE, normalizeOwnerId, vmMatchesOwnerScope, vmOwnerId } from '../admin/resource-owner.mjs'
-import { keyAllowsVm } from '../admin/key-scope.mjs'
+import { setResetPriorityEnabled } from './credential-weight.mjs'
+import { PLATFORM_SCOPE } from '../admin/resource-owner.mjs'
+import { rustKernelBusy } from '../transport/rust-kernel-client.mjs'
+import { activeCragManifestForSlot, resolveKernelDataplane, resolveSessionSlots } from '../vm/slot-engine.mjs'
+import { vmNodeDataPath } from '../cluster/placement.mjs'
+import { GATE_DIAL_TIMEOUT_MS } from '../cluster/direct-link.mjs'
 import {
-  kernelFaults,
-  rustKernelBusy,
-  rustKernelProcessUp,
-  rustKernelReachable,
-} from '../transport/rust-kernel-client.mjs'
-import { resolveSessionSlots } from '../vm/slot-engine.mjs'
-import { SeatPlanner, rankSeatCandidates } from './seat-planner.mjs'
-import { GATE_DRAINING } from './quota-gate.mjs'
-import { activeHoursOf, evaluateActiveHours } from './active-hours.mjs'
-import { vmNodeReady } from '../cluster/placement.mjs'
+  SchedulerApiError,
+  SchedulerUnavailableError,
+  VIRTUAL_POOL_IDS,
+  formatNodeKey,
+  inferModelFamily,
+} from '../scheduler/scheduler-runtime.mjs'
 
 const WAIT_TIMEOUT_MIN_MS = 1000
-const WAIT_TIMEOUT_MAX_MS = 120000
+// workerHealth()'s own default for local/ssh probes; passed explicitly so a late timeout can be told apart.
+const WORKER_HEALTH_TIMEOUT_MS = 3000
+// A no-answer probe that took this much longer than its timeout was held up by this process's event
+// loop, not by the worker: the timer could not fire on time, so the miss says nothing about the slot.
+const WORKER_HEALTH_STALL_SLACK_MS = 1000
+// Consecutive no-answer probes tolerated while the last reading was healthy and recent.
+const WORKER_HEALTH_MISS_GRACE = 1
+const WAIT_TIMEOUT_MAX_MS = 300000
 
 export const QUEUE_MAX_MIN = 1
 export const QUEUE_MAX_MAX = 999
-export const SEAT_GRACE_MAX_MS = 120000
-export const SEAT_BUDGET_RESERVE_MAX = 0.5
-export const CIRCUIT_THRESHOLD_MAX = 20
-export const CIRCUIT_OPEN_MIN_MS = 1000
 
-/** A queued request re-reads eligibility this often, so cooldown lifts and new slots reach it. */
-const QUEUE_REFRESH_MS = 2000
+export const POOL_STRATEGIES = Object.freeze(['balanced', 'fill', 'cache_first'])
 
-/** routing.pool defaults. `strategy` only places new seats; see seat-planner.mjs. */
+export function normalizePoolStrategy(raw, fallback = 'balanced') {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (value === 'fill') return 'fill'
+  if (value === 'cache_first') return 'cache_first'
+  if (value === 'balanced' || value === 'least_inflight_swrr' || value === 'round_robin') return 'balanced'
+  return fallback
+}
+
+/** routing.pool defaults (shared by panel & routing-runtime normalization). */
 export const DEFAULT_POOL_ROUTING = Object.freeze({
   strategy: 'balanced',
+  max_primary_sessions: null,
+  max_subagents_per_session: null,
   queue_max: 50,
-  seat_grace_ms: 30000,
-  seat_budget_reserve_pct: 0.02,
   fallback_wait_timeout_ms: 30000,
-  sticky_wait_timeout_ms: 45000,
-  circuit_failure_threshold: 3,
-  circuit_open_ms: 30000,
+  session_affinity_first: true,
 })
 
 const DEFAULT_CONFIG = {
   ...DEFAULT_POOL_ROUTING,
   worker_health_ttl_ms: 5000,
-  heartbeat_stale_ms: 15000,
   fable_max_per_account: 4,
   default_max_per_account: 2,
 }
@@ -97,62 +95,64 @@ function clampWaitTimeoutMs(value, fallback) {
   return clampNumber(value, fallback, WAIT_TIMEOUT_MIN_MS, WAIT_TIMEOUT_MAX_MS)
 }
 
-/**
- * Normalize the stored `routing.pool` block. Legacy strategies (weighted
- * round-robin, round-robin, lru, fill-first) read as `balanced`; the old
- * per-account waiter cap is dropped in favor of the pool-wide `queue_max`.
- */
+function sessionLimit(value, min) {
+  return Number.isInteger(value) && value >= min && value <= 20 ? value : null
+}
+
 export function normalizePoolRouting(pool = {}) {
   const next = { ...(pool && typeof pool === 'object' ? pool : {}) }
   delete next.max_waiters_per_account
-  next.strategy = next.strategy === 'fill' ? 'fill' : 'balanced'
+  delete next.circuit_failure_threshold
+  delete next.circuit_open_ms
+  delete next.fresh_account_isolation_ms
+  delete next.family_affinity_first
+  next.strategy = normalizePoolStrategy(next.strategy, DEFAULT_POOL_ROUTING.strategy)
+  next.max_primary_sessions = sessionLimit(next.max_primary_sessions, 1)
+  next.max_subagents_per_session = sessionLimit(next.max_subagents_per_session, 0)
+  next.session_affinity_first = next.session_affinity_first !== false
+  next.fable_requires_max = next.fable_requires_max === true
+  next.keep_pin_on_model_gate = next.keep_pin_on_model_gate === true
+  next.reset_priority = next.reset_priority !== false
   next.queue_max = clampNumber(next.queue_max, DEFAULT_POOL_ROUTING.queue_max, QUEUE_MAX_MIN, QUEUE_MAX_MAX)
-  next.seat_grace_ms = clampNumber(next.seat_grace_ms, DEFAULT_POOL_ROUTING.seat_grace_ms, 0, SEAT_GRACE_MAX_MS)
-  next.seat_budget_reserve_pct = clampNumber(
-    next.seat_budget_reserve_pct,
-    DEFAULT_POOL_ROUTING.seat_budget_reserve_pct,
-    0,
-    SEAT_BUDGET_RESERVE_MAX,
-    { round: false },
-  )
-  next.sticky_wait_timeout_ms = clampWaitTimeoutMs(
-    next.sticky_wait_timeout_ms,
-    DEFAULT_POOL_ROUTING.sticky_wait_timeout_ms,
-  )
   next.fallback_wait_timeout_ms = clampWaitTimeoutMs(
     next.fallback_wait_timeout_ms,
     DEFAULT_POOL_ROUTING.fallback_wait_timeout_ms,
   )
-  // UnitCircuit used to read 0 / junk as its default; store that default so the
-  // panel shows the value that actually runs.
-  next.circuit_failure_threshold = circuitSetting(
-    next.circuit_failure_threshold,
-    DEFAULT_POOL_ROUTING.circuit_failure_threshold,
-    1,
-    CIRCUIT_THRESHOLD_MAX,
-  )
-  next.circuit_open_ms = circuitSetting(
-    next.circuit_open_ms,
-    DEFAULT_POOL_ROUTING.circuit_open_ms,
-    CIRCUIT_OPEN_MIN_MS,
-    Number.MAX_SAFE_INTEGER,
-  )
+  if (next.unbound_idle_first_window_seconds !== undefined) {
+    if (next.unbound_idle_first_window_seconds === null || next.unbound_idle_first_window_seconds === '') {
+      delete next.unbound_idle_first_window_seconds
+    } else {
+      next.unbound_idle_first_window_seconds = clampNumber(next.unbound_idle_first_window_seconds, 3600, 0, 86_400)
+    }
+  }
   return next
 }
 
-function circuitSetting(value, fallback, min, max) {
-  if (!Number(value)) return fallback
-  return clampNumber(value, fallback, min, max)
+export function extractKernelMaxConcurrency(health) {
+  if (!health || typeof health !== 'object') return null
+  const raw =
+    health.mode_b_effective_max_builders ??
+    health.effective_max_builders ??
+    health.max_builders ??
+    health.max_concurrency
+  if (raw == null || raw === '') return null
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return null
+  const rounded = Math.floor(n)
+  return rounded >= 1 && rounded <= 256 ? rounded : null
 }
 
 function normalizePoolConfig(config = {}) {
-  return { ...DEFAULT_CONFIG, ...normalizePoolRouting(config) }
+  const next = { ...DEFAULT_CONFIG, ...normalizePoolRouting(config) }
+  setResetPriorityEnabled(next.reset_priority)
+  return next
 }
 
 export function formatPoolSelectionSummary(details = {}) {
   const reason = String(details.reason || '').trim()
   if (!reason) return ''
   const parts = [reason]
+  if (details.selection_reason === 'subagent-fallback') parts.push(details.selection_reason)
   const soonest = Number(details.soonest_available_ms)
   if (Number.isFinite(soonest) && soonest > 0) {
     parts.push(`soonest=${Math.round(soonest / 1000)}s`)
@@ -163,87 +163,110 @@ export function formatPoolSelectionSummary(details = {}) {
   return parts.join(' ')
 }
 
-function isUnboundAuthCooldown(candidate, bound, stickyCleared) {
-  if (!stickyCleared || !bound) return false
-  if (candidate.vmId !== bound.vmId || candidate.accountId !== bound.accountId) return false
-  return candidate.waitReason === 'account_cooldown' && isAuthCooldownReason(candidate.cooldownReason)
+export const QUOTA_GUARD_DEFAULTS = { new_session_ratio: 0.85, stop_ratio: 0.95 }
+
+function quotaValidationError(message) {
+  const error = new TypeError(message)
+  error.code = 'invalid_quota_config'
+  return error
 }
 
-/**
- * The seat book is process-wide and seat identities are client-chosen. Each
- * owner scope sees a disjoint VM inventory, so the same device under another
- * scope is another seat; otherwise one tenant's request could find the other's
- * seat "off its pool" and free it.
- */
-function scopedSeatKey(seatKey, scope = PLATFORM_SCOPE) {
-  const type = scope?.type || 'platform'
-  const owner = type === 'user' ? `user:${normalizeOwnerId(scope.userId)}` : type
-  return `${owner}|${seatKey}`
-}
-
-/** `sess:<id>` after an optional `p:anthropic:` scope. Family and device rows are not seats. */
-function sessionIdFromStickyKey(key) {
-  const raw = String(key || '')
-  const body = raw.startsWith('p:anthropic:') ? raw.slice('p:anthropic:'.length) : raw
-  if (!body.startsWith('sess:') || body.includes(':k')) return ''
-  return body.slice('sess:'.length)
-}
-
-/** Machine VM, then this session's pin, then family. Empty and duplicate VMs drop out with their reason. */
-function seatHomes({ deviceVm = '', sessionVm = '', familyVm = '' } = {}) {
-  const homes = [
-    { vmId: String(deviceVm || '').trim(), reason: 'device-affinity' },
-    { vmId: String(sessionVm || '').trim(), reason: 'sticky' },
-    { vmId: String(familyVm || '').trim(), reason: 'family-affinity' },
-  ]
-  const seen = new Set()
-  return homes.filter((home) => {
-    if (!home.vmId || seen.has(home.vmId)) return false
-    seen.add(home.vmId)
-    return true
-  })
-}
-
-function byVmHas(candidates, vmId) {
-  return (candidates || []).some((candidate) => candidate.vmId === vmId)
-}
-
-/**
- * Nothing eligible. Fable keeps its Max gate; otherwise an upstream cooldown on
- * the dropped accounts names the cause: any 529 overload cooldown is capacity
- * (529), only 429 rate-limit cooldowns are the provider's limit (429). Without
- * either, nothing will come back by waiting (503) — unless every slot is just
- * inside its operator rest window, whose open time rides along as retry_after.
- */
-function emptyPoolFailure(model, candidates, now = Date.now()) {
-  if (isFableModel(model)) return { reason: 'fable_requires_max', retry_after_ms: null }
-  if ((candidates?.rejections?.quota_guard_request_too_large || 0) > 0) {
-    return { reason: 'quota_guard_request_too_large', retry_after_ms: null }
+export function validateQuotaRoutingPatch(body = {}, currentQuota = {}) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return
+  if (!Object.prototype.hasOwnProperty.call(body, 'quota')) return
+  const quota = body.quota
+  if (!quota || typeof quota !== 'object' || Array.isArray(quota)) {
+    throw quotaValidationError('quota 必须是对象')
   }
-  const { rate_limited: limited = null, overloaded = null } = candidates?.cooldowns || {}
-  if (overloaded != null) {
-    const until = limited == null ? overloaded : Math.min(overloaded, limited)
-    return { reason: 'pool_overload_cooldown', retry_after_ms: Math.max(0, until - now) }
+  if (Object.prototype.hasOwnProperty.call(quota, 'daily_session_gate')) {
+    validateDailySessionGatePatch(quota.daily_session_gate)
   }
-  if (limited != null) return { reason: 'pool_rate_limited', retry_after_ms: Math.max(0, limited - now) }
-  const restUntil = Number(candidates?.rest_until) || 0
-  return { reason: 'no_eligible_accounts', retry_after_ms: restUntil > now ? restUntil - now : null }
+  const hasNew = Object.prototype.hasOwnProperty.call(quota, 'exhaustion_guard_new_session')
+  const hasStop = Object.prototype.hasOwnProperty.call(quota, 'exhaustion_guard_stop')
+  if (!hasNew && !hasStop) return
+  const parseRatio = (raw, field) => {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0 || raw > 1) {
+      throw quotaValidationError(`${field} 必须是 (0, 1] 之间的数字`)
+    }
+    return raw
+  }
+  const fallbackRatio = (raw, fallback) => {
+    const n = Number(raw)
+    return Number.isFinite(n) && n > 0 && n <= 1 ? n : fallback
+  }
+  const newSession = hasNew
+    ? parseRatio(quota.exhaustion_guard_new_session, 'quota.exhaustion_guard_new_session')
+    : fallbackRatio(currentQuota?.exhaustion_guard_new_session, QUOTA_GUARD_DEFAULTS.new_session_ratio)
+  const stop = hasStop
+    ? parseRatio(quota.exhaustion_guard_stop, 'quota.exhaustion_guard_stop')
+    : fallbackRatio(currentQuota?.exhaustion_guard_stop, QUOTA_GUARD_DEFAULTS.stop_ratio)
+  if (newSession > stop) {
+    throw quotaValidationError('quota.exhaustion_guard_new_session 不能大于 quota.exhaustion_guard_stop')
+  }
 }
 
-function selectionSnapshot(candidates = [], available = [], extras = {}) {
-  const now = Date.now()
-  const waitPool = extras.waitPool || candidates
-  const waitReasons = [...new Set((waitPool || []).map((candidate) => candidate.waitReason).filter(Boolean))]
-  const soonest = (waitPool || []).map((candidate) => Number(candidate.availableAt) || 0).filter((value) => value > now)
-  return {
-    reason: extras.reason,
-    wait_ms: extras.waitMs ?? 0,
-    soonest_available_ms: soonest.length ? Math.min(...soonest) - now : null,
-    wait_reasons: waitReasons,
-    eligible: (candidates || []).length,
-    available: (available || []).length,
-    sticky_cleared: !!extras.stickyCleared,
+export function quotaGuardConfigOf(quota = {}) {
+  const ratio = (value, fallback) => {
+    const n = Number(value)
+    return Number.isFinite(n) && n > 0 && n <= 1 ? n : fallback
   }
+  const stop = ratio(quota?.exhaustion_guard_stop, QUOTA_GUARD_DEFAULTS.stop_ratio)
+  const fresh = Math.min(stop, ratio(quota?.exhaustion_guard_new_session, QUOTA_GUARD_DEFAULTS.new_session_ratio))
+  return { enabled: quota?.exhaustion_guard === true, new_session_ratio: fresh, stop_ratio: stop }
+}
+
+function guardResetMs(value) {
+  if (value == null || value === '') return null
+  const n = Number(value)
+  if (Number.isFinite(n)) return n < 1e12 ? n * 1000 : n
+  const parsed = Date.parse(String(value))
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function guardWindowReading(window, now) {
+  if (!window || typeof window !== 'object') return null
+  if (isLiftedNoResetReject(window)) return null
+  const until = guardResetMs(window.reset)
+  if (until != null && until <= now) return null
+  const status = String(window.status || '').toLowerCase()
+  const raw = Number(window.utilization)
+  const hasRatio = window.utilization != null && window.utilization !== '' && Number.isFinite(raw)
+  const percent = hasRatio && raw > 1.5
+  const ratio = hasRatio ? (percent ? raw / 100 : raw) : null
+  if (status === 'rejected' || status === 'rate_limited') {
+    if (percent && ratio < 1) return { ratio, until, rejected: false }
+    return { ratio: 1, until, rejected: true }
+  }
+  if (!hasRatio) return null
+  return { ratio, until, rejected: false }
+}
+
+export function quotaGuardUsage(unified = {}, now = Date.now()) {
+  let worst = null
+  for (const key of ['5h', '7d']) {
+    const headerSample = noResetRejectExpired(unified, key, now) ? null : unified?.headers?.[key]
+    for (const sample of [headerSample, unified?.official?.[key], unified?.[key]]) {
+      const reading = guardWindowReading(sample, now)
+      if (!reading) continue
+      const better =
+        !worst ||
+        reading.ratio > worst.ratio ||
+        (reading.ratio === worst.ratio && (reading.until || 0) > (worst.until || 0))
+      if (better) worst = { ...reading, window: key }
+    }
+  }
+  return worst
+}
+
+export function quotaGuardLevel(unified, config, now = Date.now()) {
+  const usage = quotaGuardUsage(unified, now)
+  if (!usage) return { level: 'open', usage: null }
+  const overageOpen = String(unified?.overage_status || '').toLowerCase() === 'allowed'
+  if (usage.rejected && !overageOpen) return { level: 'stop', usage }
+  if (!config?.enabled) return { level: 'open', usage }
+  if (usage.ratio >= config.stop_ratio) return { level: 'stop', usage }
+  if (usage.ratio >= config.new_session_ratio) return { level: 'continuing', usage }
+  return { level: 'open', usage }
 }
 
 export function accountIdOf(vm, projectRoot = null) {
@@ -265,9 +288,32 @@ function maxConcurrencyOf(vm, fallback = 2) {
   return parseConcurrency(vm?.policy?.maxConcurrency, fallback)
 }
 
-/** Seats on this VM: its `session_slots` override, else the global default; clamped 1–20 by slot-engine. */
-function seatCapOf(vm, fallback = 20) {
-  return resolveSessionSlots(vm, { inference: { session_slots: fallback } })
+export function seatCapOf(vm, fallback = 20, options = null, routing = undefined) {
+  return Math.min(
+    resolveSessionSlots(vm, { inference: { session_slots: fallback } }),
+    effectiveSlotCount(vm, routing, options),
+  )
+}
+
+export function familyLimitsOf(vm, pool = {}, physical = seatCapOf(vm, pool.default_session_slots)) {
+  const primaryOverride = vm?.policy?.maxPrimarySessionsOverride ?? vm?.max_primary_sessions_override
+  const childOverride = vm?.policy?.maxSubagentsPerSessionOverride ?? vm?.max_subagents_per_session_override
+  const inheritedPrimary = sessionLimit(pool.max_primary_sessions, 1) ?? physical
+  const inheritedSubagents = sessionLimit(pool.max_subagents_per_session, 0)
+  const primary =
+    (primaryOverride ? sessionLimit(vm?.policy?.maxPrimarySessions ?? vm?.max_primary_sessions, 1) : null) ??
+    inheritedPrimary
+  const subagents =
+    (childOverride ? sessionLimit(vm?.policy?.maxSubagentsPerSession ?? vm?.max_subagents_per_session, 0) : null) ??
+    inheritedSubagents
+  return {
+    primary,
+    subagents,
+    physical,
+    seats: subagents == null ? physical : primary,
+    inheritedPrimary,
+    inheritedSubagents,
+  }
 }
 
 function vmTierOf(vm) {
@@ -275,60 +321,19 @@ function vmTierOf(vm) {
   return vm?.claude?.has_access || vm?.has_token ? 'pro' : null
 }
 
-function priorityOf(vm, account, now) {
-  return resolveCredentialScheduleLevel({ vm, unified: account?.unified || {}, now }).level
-}
-
-function weightOf(vm, state) {
-  return Math.max(0, Number(vm?.policy?.weight ?? state?.weight ?? 1) || 0)
-}
-
-function cooldownActive(until, now) {
-  return Number(until) > now
-}
-
-/** Account cooldowns that do not prove the account left the pool. */
-export const SOFT_COOLDOWN_REASONS = new Set(['rpm_limited', 'rate_limited_unknown'])
-
-/** Concurrency, RPM, and kernel slot-full wait on the bound account. Cooldown / fault must rotate. */
-function stickyShouldWait(waitReason, cooldownReason = null) {
-  if (
-    waitReason === 'concurrency_limit' ||
-    waitReason === 'fable_concurrency' ||
-    waitReason === 'rpm_limit' ||
-    waitReason === 'slot_busy' ||
-    waitReason === 'circuit_probe' ||
-    waitReason === 'quota_band_inflight'
-  ) {
-    return true
-  }
-  // Upstream RPM or an unproven bare 429 is a short cooldown on the same unit,
-  // not a reason to move the conversation: borrow now, return next turn.
-  return waitReason === 'account_cooldown' && SOFT_COOLDOWN_REASONS.has(String(cooldownReason || ''))
-}
-
-/** Waits that reserve() re-checks live, so a queued grant may try them without a fresh eligibility read. */
-const LIVE_RECHECKED_WAITS = new Set([
-  'concurrency_limit',
-  'fable_concurrency',
-  'rpm_limit',
-  'slot_busy',
-  'circuit_probe',
-  // Near the 5h/7d gate one call runs at a time; reserve() → tryAcquire re-reads it.
-  'quota_band_inflight',
+export const MODEL_GATE_REASONS = new Set([
+  'fable_requires_max',
+  'model_not_supported',
+  'model_not_allowed',
+  'model_fast_unavailable',
 ])
 
-function grantable(candidate) {
-  return !candidate.busy || LIVE_RECHECKED_WAITS.has(candidate.waitReason)
-}
+export const MODEL_WAIT_REASONS = new Set(['model_cooldown', 'fable_cooldown', 'fable_quota', 'fable_split'])
 
-function platformMismatch(model, vm) {
-  const detected = detectInboundPlatform(model)
-  if (!detected.ok) return false
-  const codex = isCodexVm(vm)
-  if (detected.platform === 'openai') return !codex
-  if (detected.platform === 'anthropic') return codex
-  return false
+export const SOFT_COOLDOWN_REASONS = new Set(['rpm_limited', 'rate_limited_unknown'])
+
+function directWorkerAnswered(value) {
+  return value?.ok === true || value?.engine === 'rust' || !!value?.worker_version
 }
 
 function runtimeHealthStatus(value) {
@@ -346,1024 +351,176 @@ function makeAbortError(message = 'Selection cancelled') {
   return Object.assign(new Error(message), { code: 'selection_cancelled' })
 }
 
+const DEFAULT_HEARTBEAT_QUIET_WINDOW_MS = 15_000
+
+function heartbeatFingerprint(update) {
+  const ws = update?.worker_status || {}
+  const cred = ws?.credential || {}
+  return JSON.stringify([
+    update?.vm_id || null,
+    update?.status || null,
+    Number(update?.credential_generation) || 0,
+    update?.refresh_status || null,
+    ws?.ok ?? null,
+    ws?.engine || null,
+    ws?.worker_version || null,
+    ws?.runtime_variant || null,
+    ws?.dataplane || null,
+    ws?.last_error || ws?.error || null,
+    cred?.has_access ?? null,
+    cred?.has_refresh ?? null,
+    cred?.expires_at || null,
+    cred?.credential_state || null,
+  ])
+}
+
+function allowedClaudeNodeKeysFromScope(keyScope) {
+  if (!keyScope || typeof keyScope !== 'object') return undefined
+  if (Array.isArray(keyScope.allowed_vms) && keyScope.allowed_vms.length > 0) {
+    return keyScope.allowed_vms.map((id) => formatNodeKey('claude_vm', id))
+  }
+  return undefined
+}
+
+/**
+ * Claude VM runtime facade backed solely by Rust `kin-scheduler`.
+ *
+ * M3 cutover (D4): ALL legacy Node selection, SeatPlanner, local waiter queues,
+ * local sticky reconciliation, and round-robin/priority ranking state machines
+ * have been deleted. This class retains only:
+ * 1. Strict Rust `acquireNode` / `explainDispatch` delegation (Fail-Closed 503).
+ * 2. VM execution context resolution (`executionContext`, `resolveCandidateForNode`).
+ * 3. Background worker health probing & quota/cooldown telemetry reporting to Rust.
+ * 4. Lightweight in-flight observability gauges (`vmInflight`, `snapshot`, `seatSnapshot`).
+ */
+function toIsoMs(ms) {
+  const n = Number(ms)
+  if (!Number.isFinite(n) || n <= 0) return null
+  return new Date(Math.min(n, 8.64e15)).toISOString()
+}
+
+function parseJsonSafe(raw, fallback = null) {
+  if (raw == null) return fallback
+  try {
+    return typeof raw === 'string' ? JSON.parse(raw) : raw
+  } catch {
+    return fallback
+  }
+}
+
 export class PoolScheduler extends EventEmitter {
   constructor({
     projectRoot,
-    stickyRouter = null,
     accountQuota = null,
     runtimeRepo = null,
     workerHealth = null,
+    getRouting = () => ({}),
     config = {},
+    schedulerRuntime = null,
+    pgPool = null,
   } = {}) {
     super()
-    // One 'change' listener per open panel seat stream.
     this.setMaxListeners(100)
     this.projectRoot = projectRoot
-    this.stickyRouter = stickyRouter
     this.accountQuota = accountQuota
     this.runtimeRepo = runtimeRepo
     this.workerHealth = workerHealth
+    this.getRouting = getRouting
     this.config = normalizePoolConfig(config)
-    this.lastStickyCleared = false
+    this.schedulerRuntime = schedulerRuntime || null
+    this._explicitPgPool = pgPool || null
+    this._pgRuntimeStateCache = new Map() // accountId -> merged runtime state (PG async cache)
+    this._vmAuthCooldownActive = new Set() // vmIds with an active in-process auth cooldown marker
+    // Observability gauges only (panel live stream & graceful drain check).
     this.inflight = new Map()
-    this.inflightFamily = new Map()
-    /** vmId → live reservations; mirrors `inflight` (per account) for the panel. */
     this.vmInflight = new Map()
-    this.waiters = new Map()
+    this.changePending = false
     this.healthCache = new Map()
+    // 238 `node_offline`: last probe could not reach the worker. Read by the
+    // scheduler telemetry batch so the 2s push does not undo the exclusion.
+    this.workerUnreachable = new Map()
+    // vmId -> consecutive no-answer health probes held over by _holdHealthThroughMiss.
+    this.healthMisses = new Map()
     this.healthFlights = new Map()
     this.healthWrites = new Map()
+    this._lastWrittenHeartbeats = new Map() // accountId -> { fingerprint, at }
+    this.heartbeatQuietWindowMs =
+      config?.heartbeat_quiet_window_ms !== undefined
+        ? Math.max(0, Number(config.heartbeat_quiet_window_ms) || 0)
+        : DEFAULT_HEARTBEAT_QUIET_WINDOW_MS
     this.maintenanceTimer = null
+    this.maintenanceKickoff = null
     this.maintenanceFlight = null
     this.maintenanceStopped = false
     this.lastUsed = new Map()
-    this.cooldownTimers = new Map()
-    this.planner = new SeatPlanner({
-      graceMs: 0,
-      reservePct: this.config.seat_budget_reserve_pct,
-      strategy: this.config.strategy,
-      stickyWaitMs: () => this.config.sticky_wait_timeout_ms,
-      stickyTtlMs: () => (Number(this.stickyRouter?.config?.ttl_seconds) || 86400) * 1000,
-      onChange: () => this.emit('change'),
-    })
     this.unitCircuit = unitCircuit
-    if (runtimeRepo) this.unitCircuit.bindRepo(runtimeRepo)
-    this.restoreStickySeats()
   }
 
-  /**
-   * Machine VM from the sticky row. Written inside claimSeat, before the
-   * caller awaits again, so a second first session of the same machine sees
-   * it. Expiry and unbind live in that row; there is no second copy.
-   */
-  machineHome(deviceKey) {
-    const key = String(deviceKey || '').trim()
-    if (!key) return ''
-    return this.stickyRouter?.resolve?.(key)?.vmId || ''
+  _resolvePgPool() {
+    if (this._explicitPgPool !== null) return this._explicitPgPool
+    const db = this.runtimeRepo?.db
+    if (db?.engine === 'postgres' && isDbOpen() && db === getDb()) return getPgPool()
+    return null
   }
 
-  rememberMachine(deviceKey, { vmId, accountId }) {
-    const key = String(deviceKey || '').trim()
-    const vm = String(vmId || '').trim()
-    const account = String(accountId || '').trim()
-    if (!key || !vm || !account || this.stickyRouter?.resolve?.(key)?.vmId) return
-    const payload = { accountId: account, vmId: vm }
-    if (this.stickyRouter?.bindDeviceAffinity) {
-      this.stickyRouter.bindDeviceAffinity(key, payload, { countHit: false })
-      return
-    }
-    this.stickyRouter?.bind?.(key, payload, { countHit: false })
-  }
-
-  /**
-   * The seat book is live capacity. A sticky row remembers the VM until its
-   * TTL, but an ended dialog must not occupy a session slot after restart.
-   * Only a canonical `sess:` row whose slot handoff (`held_until`) is still in
-   * the future is restored, and that hold frees unless the session queues
-   * again. Device affinity and family pins never become seats.
-   */
-  restoreStickySeats(now = Date.now()) {
-    const rows = this.stickyRouter?.repo?.all?.()
-    if (!rows) return 0
-    let restored = 0
-    for (const [key, ent] of Object.entries(rows)) {
-      const sessionId = sessionIdFromStickyKey(key)
-      if (!sessionId || !ent?.vm_id || !ent?.account_id) continue
-      if (ent.slot_index == null || !Number.isInteger(Number(ent.slot_index))) continue
-      const heldUntil = Number(ent.held_until)
-      if (!Number.isFinite(heldUntil) || now >= heldUntil) continue
-      let vm = null
-      try {
-        vm = this.projectRoot ? getVm(this.projectRoot, ent.vm_id) : null
-      } catch {
-        vm = null
-      }
-      const owner = vmOwnerId(vm)
-      const scope = owner ? { type: 'user', userId: owner } : PLATFORM_SCOPE
-      const seatKey = scopedSeatKey(`seat:sess:${sessionId}`, scope)
-      const seat = this.planner.restore(seatKey, {
-        vmId: ent.vm_id,
-        accountId: ent.account_id,
-        index: Number(ent.slot_index),
-        heldUntil,
-        cap: vm ? seatCapOf(vm, this.config.default_session_slots) : 0,
-      })
-      if (seat) restored += 1
-    }
-    return restored
-  }
-
-  /**
-   * `seatKey` is the client-session seat identity (resolveSeatIdentity).
-   * Requests with one go through the seat planner; pinned diagnostics,
-   * seatless probes and keyless callers keep the direct pick-and-wait path.
-   * A granted seat occupies its slot only while this dialog has a request in
-   * flight or queued on the VM. Request end frees the slot. Sticky VM memory
-   * stays until sticky TTL, or until the home is unschedulable / an error
-   * clears it.
-   */
-  async selectAndReserve(args = {}) {
-    const pinned = !!String(args.pinVmId || '').trim()
-    if (args.seatKey && !pinned && !args.skipSessionSlot) {
-      return this.selectSeat({ ...args, seatKey: scopedSeatKey(args.seatKey, args.ownerScope) })
-    }
-    return this.selectDirect(args)
-  }
-
-  async selectDirect({
-    model,
-    stickyKey = null,
-    excluded = new Set(),
-    spilled = new Set(),
-    avoid = null,
-    signal,
-    deadline = null,
-    allowWait = true,
-    pinVmId = null,
-    familyVmId = null,
-    deviceVmId = null,
-    ownerScope = PLATFORM_SCOPE,
-    keyScope = null,
-    stickyKeys = null,
-    quotaRequest = null,
-  } = {}) {
-    const startedAt = Date.now()
-    let queueWaitMs = 0
-    const pinned = !!String(pinVmId || '').trim()
-    const blocked = new Set(excluded)
-    let stickyCleared = false
-    let familyGated = false
-    const boundBefore = stickyKey ? this.stickyRouter?.resolve?.(stickyKey) : null
-    const fail = (reason, candidates = [], available = [], waitPool = candidates) => {
-      const waitMs = Date.now() - startedAt
-      return {
-        ok: false,
-        code: 'no_available_accounts',
-        waitMs,
-        queueWaitMs,
-        schedulingMs: Math.max(0, waitMs - queueWaitMs),
-        familyGated,
-        ...selectionSnapshot(candidates, available, { reason, waitMs, stickyCleared, waitPool }),
-      }
-    }
-    const failoverDeadline = Number(deadline) || null
-    const defaultPlanMs = stickyKey ? this.config.sticky_wait_timeout_ms : this.config.fallback_wait_timeout_ms
-    const loopDeadline = failoverDeadline || startedAt + defaultPlanMs
-    const finishReserve = (selected, reservation) => ({
-      ...selected,
-      ...reservation,
-      familyGated,
-      stickyCleared,
-      waitMs: Date.now() - startedAt,
-      queueWaitMs,
-      schedulingMs: Math.max(0, Date.now() - startedAt - queueWaitMs),
-      waitPlan: this.makeWaitPlan(selected, {
-        sticky: selected.selectionReason === 'sticky',
-        requestDeadline: loopDeadline,
-      }),
-      slotWaitMs: this.remainingSlotWaitMs({
-        startedAt,
-        loopDeadline,
-        sticky: selected.selectionReason === 'sticky',
-      }),
-    })
-    for (;;) {
-      if (signal?.aborted) throw makeAbortError()
-      const candidates = await this.eligibleCandidates({
-        model,
-        excluded: blocked,
-        signal,
-        pinVmId,
-        ownerScope,
-        keyScope,
-        quotaRequest,
-      })
-      // A gated family home (quota, credential, excluded) is a migration
-      // signal for the caller. Busy is not: it still yields a candidate.
-      const familyVm = familyVmId ? String(familyVmId).trim() : ''
-      if (familyVm && !pinned && !candidates.some((candidate) => candidate.vmId === familyVm)) familyGated = true
-      const available = candidates.filter((candidate) => this.isReservable(candidate))
-      const preferred = avoid?.size
-        ? available.filter((candidate) => !avoid.has(candidate.accountId) && !avoid.has(candidate.vmId))
-        : available
-      let selected = this.pick(preferred, {
-        stickyKey,
-        eligible: candidates,
-        spilled,
-        stickyKeys,
-        deviceVmId,
-        familyVmId: familyGated ? null : familyVm,
-      })
-      if (this.lastStickyCleared) stickyCleared = true
-      const reserveMisses = []
-      const attempted = new Set()
-      // Free capacity first: a sticky or preferred miss scans every other
-      // candidate before anything waits. Borrowing never moves the durable pin.
-      while (selected) {
-        const reservation = this.reserve(selected, { skipQuota: pinned, pinned })
-        if (reservation) return finishReserve(selected, reservation)
-        reserveMisses.push({ ...selected, busy: true, waitReason: selected.waitReason || 'concurrency_limit' })
-        attempted.add(selected.accountId)
-        const remaining = preferred.filter(
-          (candidate) =>
-            !attempted.has(candidate.accountId) && !blocked.has(candidate.accountId) && !blocked.has(candidate.vmId),
-        )
-        if (!remaining.length) break
-        selected = this.pick(remaining, {
-          stickyKey: null,
-          eligible: candidates,
-          deviceVmId,
-          familyVmId: familyGated ? null : familyVm,
-        })
-      }
-      const effectiveCandidates = reserveMisses.length
-        ? candidates.map((candidate) => {
-            const missed = reserveMisses.find((item) => item.accountId === candidate.accountId)
-            return missed || candidate
-          })
-        : candidates
-      const effectiveAvailable = reserveMisses.length
-        ? available.filter((candidate) => !attempted.has(candidate.accountId))
-        : available
-      const waitCandidates = reserveMisses.length ? effectiveCandidates : candidates
-      const waitAvailable = reserveMisses.length ? effectiveAvailable : available
-      if (waitCandidates.length === 0) {
-        const empty = emptyPoolFailure(model, candidates)
-        return { ...fail(empty.reason, waitCandidates, waitAvailable), retry_after_ms: empty.retry_after_ms }
-      }
-      const waitPool = waitCandidates.filter(
-        (candidate) => !isUnboundAuthCooldown(candidate, boundBefore, stickyCleared),
-      )
-      if (!allowWait || Date.now() >= loopDeadline) {
-        return fail('all_accounts_busy', waitCandidates, waitAvailable, waitPool)
-      }
-      const now = Date.now()
-      const wakeAts = waitPool.map((candidate) => Number(candidate.availableAt) || 0).filter((value) => value > now)
-      // Health / quota hops are async; availableAt can expire before we slice the wait.
-      const staleWindowWake =
-        !wakeAts.length &&
-        waitPool.some((candidate) => {
-          const at = Number(candidate.availableAt) || 0
-          return at > 0 && at <= now
-        })
-      const concurrencyWait = waitPool.some((candidate) => candidate.busy && stickyShouldWait(candidate.waitReason))
-      const waitPlan = this.resolveWaitPlan({
-        candidates: waitPool,
-        stickyKey,
-        stickyCleared,
-        requestDeadline: loopDeadline,
-      })
-      const waitDeadline = waitPlan?.deadline || loopDeadline
-      if (wakeAts.length && Math.min(...wakeAts) >= waitDeadline && !concurrencyWait) {
-        return fail('all_accounts_busy', waitCandidates, waitAvailable, waitPool)
-      }
-      if (!waitPlan || waitPlan.timeoutMs <= 0) {
-        return fail('all_accounts_busy', waitCandidates, waitAvailable, waitPool)
-      }
-      const waitCap = Math.min(waitDeadline, loopDeadline)
-      const sliceDeadline = wakeAts.length ? Math.min(waitCap, ...wakeAts) : staleWindowWake ? now + 1 : waitCap
-      const queuedAt = Date.now()
-      const waited = await this.waitForCapacity({
-        signal,
-        deadline: sliceDeadline,
-        accountId: waitPlan.accountId,
-        vmId: waitPlan.vmId,
-        sticky: waitPlan.sticky,
-        stickyKey,
-      })
-      queueWaitMs += Date.now() - queuedAt
-      // Notify continues the loop and re-reads eligibility from scratch.
-      // Only a wait-plan / failover deadline timeout is all_accounts_busy.
-      if (!waited?.woken && sliceDeadline >= waitCap) {
-        return fail('all_accounts_busy', waitCandidates, waitAvailable, waitPool)
-      }
-    }
-  }
-
-  /**
-   * Seat path. A seated session rides its seat and waits for VM concurrency
-   * in that VM's FIFO, never on another VM. A new session takes a free seat
-   * (sticky VM first, then strategy) or queues in arrival order: on its
-   * sticky VM until `sticky_wait_timeout_ms`, then globally until
-   * `fallback_wait_timeout_ms`. A seated session's concurrency wait times out
-   * after `sticky_wait_timeout_ms`. Timeouts are `pool_queue_timeout`.
-   * Finishing a request keeps the seat until sticky TTL.
-   */
-  async selectSeat({
-    model,
-    seatKey,
-    stickyKey = null,
-    stickyKeys = null,
-    excluded = new Set(),
-    spilled = new Set(),
-    avoid = null,
-    signal,
-    deadline = null,
-    allowWait = true,
-    familyVmId = null,
-    deviceVmId = null,
-    deviceKey = null,
-    ownerScope = PLATFORM_SCOPE,
-    keyScope = null,
-    quotaRequest = null,
-  } = {}) {
-    const startedAt = Date.now()
-    const failoverDeadline = Number(deadline) || Number.POSITIVE_INFINITY
-    const familyVm = familyVmId ? String(familyVmId).trim() : ''
-    const machineKey = String(deviceKey || '').trim()
-    const deviceVmOf = () => this.machineHome(machineKey) || String(deviceVmId || '').trim()
-    const avoided = (candidate) => !!avoid?.size && (avoid.has(candidate.accountId) || avoid.has(candidate.vmId))
-    let stickyCleared = false
-    let familyGated = false
-    let seatMoved = false
-    let candidates = []
-    let ticket = null
-    let consumed = false
-    const timings = () => {
-      const waitMs = Date.now() - startedAt
-      const queueWaitMs = ticket ? Math.max(0, (ticket.grantedAt || Date.now()) - ticket.enqueuedAt) : 0
-      return { waitMs, queueWaitMs, schedulingMs: Math.max(0, waitMs - queueWaitMs) }
-    }
-    const fail = (reason) => {
-      const waitMs = Date.now() - startedAt
-      const available = candidates.filter((candidate) => this.isReservable(candidate))
-      return {
-        ok: false,
-        code: 'no_available_accounts',
-        ...timings(),
-        familyGated,
-        retry_after_ms: this.planner.retryAfterMs(candidates.map((candidate) => candidate.vmId)),
-        ...selectionSnapshot(candidates, available, { reason, waitMs, stickyCleared }),
-      }
-    }
-    const finish = (granted) => {
-      consumed = true
-      return {
-        ...granted.candidate,
-        ...granted.reservation,
-        selectionReason: granted.selectionReason,
-        seatKey,
-        seatMoved: seatMoved && granted.seatOpened,
-        familyGated,
-        stickyCleared,
-        ...timings(),
-        slotWaitMs: this.remainingSlotWaitMs({ startedAt: Date.now(), loopDeadline: failoverDeadline, sticky: true }),
-      }
-    }
+  _getRuntimeStateCached(accountId) {
+    if (!accountId) return null
+    const pgPool = this._resolvePgPool()
     try {
-      for (;;) {
-        if (signal?.aborted) throw makeAbortError()
-        if (ticket?.granted) return finish(ticket.granted)
-        const held = this.planner.seatOf(seatKey)
-        let checkedHomeOnly = false
-        if (held && !avoid?.has(held.vmId) && !avoid?.has(held.accountId)) {
-          candidates = await this.eligibleCandidates({
-            model,
-            excluded,
-            signal,
-            ownerScope,
-            keyScope,
-            quotaRequest,
-            onlyVmIds: new Set([held.vmId]),
-          })
-          const home = candidates[0]
-          checkedHomeOnly = !!home && (!home.busy || stickyShouldWait(home.waitReason, home.cooldownReason))
-        }
-        if (!checkedHomeOnly) {
-          candidates = await this.eligibleCandidates({ model, excluded, signal, ownerScope, keyScope, quotaRequest })
-        }
-        // A grant can land while eligibility was being re-read.
-        if (ticket?.granted) return finish(ticket.granted)
-        if (!checkedHomeOnly && familyVm && !candidates.some((candidate) => candidate.vmId === familyVm))
-          familyGated = true
-        const byVm = new Map(candidates.map((candidate) => [candidate.vmId, candidate]))
-        if (ticket) ticket.candidates = byVm
-        const now = Date.now()
-        // Home left the pool (circuit open, unschedulable, hard cooldown, removed).
-        // A full home is still a candidate, so that wait keeps its sticky clock.
-        if (ticket?.kind === 'seat' && ticket.vmId && !byVm.has(ticket.vmId)) {
-          this.planner.toGlobal(ticket)
-          ticket.deadline = Math.min(failoverDeadline, now + this.config.fallback_wait_timeout_ms)
-        }
-        let seat = this.planner.seatOf(seatKey)
-        if (seat) {
-          const home = byVm.get(seat.vmId)
-          const homeUsable = !!home && (!home.busy || stickyShouldWait(home.waitReason, home.cooldownReason))
-          // A home that left the pool (quota, credential, failover exclusion) or a
-          // same-unit retry with a free seat elsewhere moves the device now, without grace.
-          const steerAway = homeUsable && avoided(home) && this.openableCandidates(candidates, avoided).length > 0
-          if (!homeUsable || steerAway) {
-            this.planner.free(seat)
-            seatMoved = true
-            seat = null
-          } else if (avoided(home) && !allowWait) {
-            return fail('all_accounts_busy')
-          }
-        }
-        // A surviving seat fixes this turn's VM; family affinity cannot move
-        // it. An ended dialog has no seat, and its sticky VM memory stays
-        // until TTL even when the family home is a different VM.
-        const sticky = this.reconcileSticky({
-          stickyKey,
-          stickyKeys,
-          eligible: candidates,
-          spilled,
-          familyVmId: null,
-        })
-        if (sticky.cleared) stickyCleared = true
-        if (seat) {
-          if (!ticket) {
-            if (!this.planner.hasConcWaiters(seat.vmId)) {
-              const granted = this.claimSeat(seatKey, byVm.get(seat.vmId), 'seat-held')
-              if (granted) return finish(granted)
-            }
-            if (!allowWait || now >= failoverDeadline) return fail('all_accounts_busy')
-            ticket = this.enqueueTicket({
-              seatKey,
-              kind: 'conc',
-              vmId: seat.vmId,
-              candidates: byVm,
-              deadline: Math.min(failoverDeadline, now + this.config.sticky_wait_timeout_ms),
-            })
-          } else if (ticket.kind !== 'conc' || ticket.vmId !== seat.vmId) {
-            this.planner.place(ticket, { kind: 'conc', vmId: seat.vmId })
-          }
-          this.planner.pump(seat.vmId)
-        } else {
-          // Machine/device home first, then the session's own pin, then family.
-          // A new session of a machine that already has a VM takes a free slot
-          // there before any other VM. A full home is waited, not skipped.
-          const homes = seatHomes({
-            deviceVm: deviceVmOf(),
-            sessionVm: sticky.vmId || '',
-            familyVm: familyGated ? '' : familyVm,
-          })
-
-          if (!ticket) {
-            const granted = this.openNewSeat(seatKey, candidates, { avoided, homes, deviceKey: machineKey })
-            if (granted) return finish(granted)
-            if (!candidates.length) {
-              const empty = emptyPoolFailure(model, candidates)
-              return { ...fail(empty.reason), retry_after_ms: empty.retry_after_ms }
-            }
-            if (!allowWait || now >= failoverDeadline) return fail('all_accounts_busy')
-            let home = null
-            for (const entry of homes) {
-              const candidate = byVm.get(entry.vmId)
-              if (candidate && (!candidate.busy || stickyShouldWait(candidate.waitReason))) {
-                home = candidate
-                break
-              }
-            }
-            ticket = home
-              ? this.enqueueTicket({
-                  seatKey,
-                  kind: 'seat',
-                  vmId: home.vmId,
-                  candidates: byVm,
-
-                  stickyUntil: Math.min(failoverDeadline, now + this.config.sticky_wait_timeout_ms),
-                  deadline: failoverDeadline,
-                })
-              : this.enqueueTicket({
-                  seatKey,
-                  kind: 'global',
-                  vmId: null,
-                  candidates: byVm,
-                  deadline: Math.min(failoverDeadline, now + this.config.fallback_wait_timeout_ms),
-                })
-          } else if (ticket.kind === 'conc') {
-            // Its seat moved away: wait for a new seat on the same terms as a new device.
-            this.planner.place(ticket, { kind: 'global', vmId: null })
-            ticket.deadline = Math.min(failoverDeadline, now + this.config.fallback_wait_timeout_ms)
-          }
-          for (const vmId of ticket.vmId ? [ticket.vmId] : byVm.keys()) this.planner.pump(vmId)
-        }
-        if (ticket.granted) return finish(ticket.granted)
-        const until = ticket.kind === 'seat' ? ticket.stickyUntil : ticket.deadline
-        await this.waitTicket(ticket, { signal, until: Math.min(until, Date.now() + QUEUE_REFRESH_MS) })
-        if (ticket.granted) return finish(ticket.granted)
-        const after = Date.now()
-        if (ticket.kind === 'seat' && after >= ticket.stickyUntil) {
-          this.planner.toGlobal(ticket)
-          ticket.deadline = Math.min(failoverDeadline, after + this.config.fallback_wait_timeout_ms)
-          continue
-        }
-        if (after >= ticket.deadline) return fail('pool_queue_timeout')
+      const snap = getCacheRuntime()?.scheduler?.getSchedulingSnapshotSync?.()
+      const entry = snap?.byAccountId?.get?.(accountId)
+      if (entry?.state) return entry.state
+      if (pgPool && snap?.byAccountId instanceof Map && snap.byAccountId.size > 0) {
+        return this._pgRuntimeStateCache.get(accountId) || null
       }
-    } finally {
-      this.planner.forgetGranted(ticket)
-      this.planner.remove(ticket)
-      // Granted while the caller went away: hand the seat and the slot back.
-      if (ticket?.granted && !consumed) ticket.granted.reservation.release()
+    } catch {}
+    if (pgPool) {
+      return this._pgRuntimeStateCache.get(accountId) || null
     }
+    return this.runtimeRepo?.get?.(accountId) || null
   }
 
-  /**
-   * VMs that can take a brand-new seat right now without passing anyone
-   * queued for it. A VM near its 5h/7d gate (draining) is a last resort: it
-   * only takes a new device when no open VM can.
-   */
-  openableCandidates(candidates, avoided = () => false) {
-    const openable = candidates.filter(
-      (candidate) =>
-        !avoided(candidate) &&
-        this.isReservable(candidate) &&
-        this.planner.canOpen(candidate.vmId, candidate.seatCap, candidate.headroom) &&
-        !this.planner.hasSeatWaiters(candidate.vmId),
-    )
-    const open = openable.filter((candidate) => !candidate.draining)
-    return open.length ? open : openable
+  setSchedulerRuntime(rt) {
+    this.schedulerRuntime = rt || null
   }
 
-  /**
-   * Preferred homes first, but only a home with a free slot. A full machine
-   * VM is not skipped for another VM here; the caller queues on it. Homes
-   * with no free slot drop out, then the configured strategy fills the rest.
-   */
-  openNewSeat(seatKey, candidates, { avoided, homes = [], deviceKey = '' }) {
-    const openable = this.openableCandidates(candidates, avoided)
-    if (!openable.length) return null
-    for (const home of homes) {
-      const match = openable.find((candidate) => candidate.vmId === home.vmId)
-      const granted = match ? this.claimSeat(seatKey, match, home.reason, deviceKey) : null
-      if (granted) return granted
+  requireSchedulerRuntime(override = null) {
+    const rt = override || this.schedulerRuntime
+    if (!rt) {
+      throw new SchedulerUnavailableError('Rust scheduler runtime is unavailable', {
+        reason: 'runtime_missing',
+      })
     }
-    const reserved = new Set(homes.map((home) => home.vmId))
-    const elsewhere = openable.filter((candidate) => !reserved.has(candidate.vmId))
-    const homeFull = homes.some((home) => {
-      let cap = 0
-      let present = false
-      for (const item of candidates) {
-        if (item?.vmId !== home.vmId) continue
-        present = true
-        cap = Number(item.seatCap) || 0
-      }
-      return present && cap > 0 && this.planner.openCount(home.vmId) >= cap
-    })
-    if (homeFull) return null
-    for (const candidate of this.planner.rank(elsewhere.length ? elsewhere : openable)) {
-      const granted = this.claimSeat(seatKey, candidate, this.planner.strategy, deviceKey)
-      if (granted) return granted
+    return rt
+  }
+
+  capacityOptionsForVm(vm, routing = null) {
+    if (!vm) return null
+    const cached = this.healthCache?.get?.(vm.id)?.value
+    const healthCaps = cached?.capabilities || cached?.worker_status?.capabilities
+    if (Array.isArray(healthCaps) && healthCaps.length) return { capabilities: healthCaps }
+    if (cached?.transport === 'headless_bridge') return { headlessBridge: true }
+    const effectiveRouting =
+      routing && typeof routing === 'object'
+        ? routing
+        : typeof this.getRouting === 'function'
+          ? this.getRouting() || {}
+          : {}
+    if (
+      this.projectRoot &&
+      (resolveKernelDataplane(vm, effectiveRouting) === 'crag' ||
+        vm.kernel_installation?.kernel === 'crag' ||
+        vm.runtime?.runtime_variant === 'crag-v2')
+    ) {
+      const manifest = activeCragManifestForSlot(this.projectRoot, vm, vmCliHomePath(this.projectRoot, vm.id))
+      if (manifest?.capabilities) return { capabilities: manifest.capabilities }
     }
     return null
   }
 
-  /**
-   * Synchronous claim: the reservation (concurrency, quota/RPM, circuit) and
-   * the seat land together or not at all. The session's existing seat must be
-   * on this VM; otherwise a new one opens only under cap and budget.
-   */
-  claimSeat(seatKey, candidate, selectionReason, deviceKey = '') {
-    if (!candidate || !grantable(candidate)) return null
-    const current = this.planner.seatOf(seatKey)
-    if (current && current.vmId !== candidate.vmId) return null
-    if (!current && !this.planner.canOpen(candidate.vmId, candidate.seatCap, candidate.headroom)) return null
-    const reservation = this.reserve(candidate)
-    if (!reservation) return null
-    this.rememberMachine(deviceKey, { vmId: candidate.vmId, accountId: candidate.accountId })
-    const seat =
-      current ||
-      this.planner.open(seatKey, { vmId: candidate.vmId, accountId: candidate.accountId, cap: candidate.seatCap })
-    this.planner.hold(seat)
-    const releaseRequest = reservation.release
-    let released = false
-    return {
-      candidate,
-      selectionReason,
-      seatOpened: !current,
-      reservation: {
-        ...reservation,
-        slotIndex: seat.index,
-        release: () => {
-          if (released) return
-          released = true
-          releaseRequest()
-          this.planner.release(seat)
-        },
-      },
-    }
-  }
-
-  enqueueTicket({ seatKey, kind, vmId, candidates, deadline, stickyUntil = null }) {
-    if (this.queuedTotal() >= this.config.queue_max) throw this.queueFullError([...candidates.keys()])
-    const ticket = {
-      seatKey,
-      kind,
-      vmId,
-      candidates,
-      deadline,
-      stickyUntil,
-
-      enqueuedAt: Date.now(),
-      queued: false,
-      granted: null,
-      wake: null,
-      accepts: (id) => ticket.kind === 'global' && ticket.candidates.has(id),
-      vmIds: () => [...ticket.candidates.keys()],
-      tryGrant: (id) => {
-        const granted = this.claimSeat(ticket.seatKey, ticket.candidates.get(id), 'queued')
-        if (!granted) return false
-        ticket.granted = granted
-        ticket.grantedAt = Date.now()
-        return true
-      },
-    }
-    this.planner.enqueue(ticket)
-    return ticket
-  }
-
-  waitTicket(ticket, { signal, until }) {
-    if (ticket.granted) return Promise.resolve()
-    return new Promise((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer)
-        signal?.removeEventListener?.('abort', onAbort)
-        ticket.wake = null
-      }
-      const done = () => {
-        cleanup()
-        resolve()
-      }
-      const onAbort = () => {
-        cleanup()
-        reject(makeAbortError())
-      }
-      const timer = setTimeout(done, Math.max(1, until - Date.now()))
-      ticket.wake = done
-      if (signal?.aborted) onAbort()
-      else signal?.addEventListener?.('abort', onAbort, { once: true })
-    })
-  }
-
-  /** Every Claude request waiting right now: seat queues plus cooldown / RPM / concurrency waiters. */
-  queuedTotal() {
-    return this.planner.pending() + this.totalWaiters()
-  }
-
-  queueFullError(vmIds = null) {
-    return Object.assign(new Error('Claude pool queue is full'), {
-      code: 'pool_wait_queue_full',
-      retryAfterMs: this.planner.retryAfterMs(vmIds),
-    })
-  }
-
-  /**
-   * The session pin as pick() treats it: a bound home that left the pool, or
-   * sits in a cooldown that must rotate, releases the pin; capacity keeps it.
-   * `spilled` homes keep their pin. Returns the VM the pin still points at.
-   */
-  reconcileSticky({ stickyKey = null, stickyKeys = null, eligible = [], spilled = null, familyVmId = null } = {}) {
-    const bound = stickyKey ? this.stickyRouter?.resolve?.(stickyKey) : null
-    if (!bound) return { cleared: false, vmId: null, match: null }
-    const familyVm = familyVmId ? String(familyVmId).trim() : ''
-    if (familyVm && bound.vmId !== familyVm && eligible.some((candidate) => candidate.vmId === familyVm)) {
-      // The family home moved: this session follows it instead of keeping a stale pin.
-      this.releaseSticky(bound, stickyKey, stickyKeys)
-      return { cleared: true, vmId: null, match: null }
-    }
-    const match = eligible.find((candidate) => candidate.vmId === bound.vmId && candidate.accountId === bound.accountId)
-    if (!match) {
-      if (!spilled?.has(bound.accountId)) this.releaseSticky(bound, stickyKey, stickyKeys)
-      return { cleared: true, vmId: null, match: null }
-    }
-    if (match.busy && !stickyShouldWait(match.waitReason, match.cooldownReason)) {
-      // Auth / quota / pause cooldown: the conversation moves.
-      this.releaseSticky(bound, stickyKey, stickyKeys)
-      return { cleared: true, vmId: null, match: null }
-    }
-    return { cleared: false, vmId: bound.vmId, match }
-  }
-
-  async eligibleCandidates({
-    model = null,
-    excluded = new Set(),
-    signal = undefined,
-    pinVmId = null,
-    ownerScope = /** @type {import('../admin/resource-owner.mjs').OwnerScope} */ (PLATFORM_SCOPE),
-    keyScope = null,
-    quotaRequest = null,
-    onlyVmIds = null,
-  } = {}) {
-    const now = Date.now()
-    const summaries = listVms(this.projectRoot)
-    const candidates = Object.assign([], {
-      cooldowns: { rate_limited: /** @type {number|null} */ (null), overloaded: /** @type {number|null} */ (null) },
-      rejections: { quota_guard_request_too_large: 0 },
-      rest_until: /** @type {number|null} */ (null),
-    })
-    const pin = pinVmId ? String(pinVmId).trim() : ''
-    const entries = []
-    for (const summary of summaries) {
-      if (onlyVmIds && !onlyVmIds.has(summary.id)) continue
-      if (signal?.aborted) throw makeAbortError()
-      if (pin && summary.id !== pin) continue
-      const vm = getVm(this.projectRoot, summary.id)
-      if (!vm) continue
-      if (!pin && platformMismatch(model, vm)) continue
-      if (!vmMatchesOwnerScope(vm, ownerScope)) continue
-      if (!keyAllowsVm(keyScope, vm)) continue
-      const accountId = accountIdOf(vm, this.projectRoot)
-      if (!accountId || excluded.has(accountId) || excluded.has(vm.id)) continue
-      entries.push({ vm, accountId })
-    }
-    const snapshots = this.runtimeRepo
-      ? this.runtimeRepo.schedulingSnapshot(entries.map((entry) => entry.accountId))
-      : new Map()
-    for (const { vm, accountId } of entries) {
-      if (signal?.aborted) throw makeAbortError()
-      const snapshot = snapshots.get(accountId)
-      const state = snapshot?.state || null
-      const account = snapshot?.account || null
-      const eligibility = await this.checkEligibility({
-        vm,
-        accountId,
-        state,
-        account,
-        model,
-        now,
-        signal,
-        pinned: !!pin,
-        quotaRequest,
-      })
-      if (!eligibility.ok) {
-        const kind = eligibility.reason
-        if (kind === 'rate_limited' || kind === 'overloaded') {
-          const until = Number(eligibility.until) || 0
-          const prev = candidates.cooldowns[kind]
-          candidates.cooldowns[kind] = prev == null ? until : Math.min(prev, until)
-        } else if (kind === 'quota_guard_request_too_large') {
-          candidates.rejections.quota_guard_request_too_large += 1
-        } else if (kind === 'rest_period') {
-          const until = Number(eligibility.until) || 0
-          candidates.rest_until = candidates.rest_until == null ? until : Math.min(candidates.rest_until, until)
-        }
-        continue
-      }
-      const maxConcurrency = this.effectiveMaxConcurrency(
-        vm,
-        eligibility.account,
-        parseConcurrency(this.config.default_max_per_account, 2),
-      )
-      const inflight = this.inflight.get(accountId) || 0
-      const seatCap = seatCapOf(vm, this.config.default_session_slots)
-      this.planner.noteCap(vm.id, seatCap)
-      candidates.push({
-        ok: true,
-        vmId: vm.id,
-        accountId,
-        vm,
-        state,
-        model: normalizeModel(model),
-        priority: priorityOf(vm, eligibility.account, now),
-        weight: weightOf(vm, state),
-        inflight,
-        maxConcurrency,
-        seatCap,
-        headroom: eligibility.headroom ?? null,
-        draining: eligibility.gateZone === GATE_DRAINING,
-        account: eligibility.account || null,
-        loadRatio: (inflight + this.waiterCount(accountId)) / maxConcurrency,
-        lastUsedAt: this.lastUsed.get(accountId) || state?.last_used_at || 0,
-        workerStatus: eligibility.workerStatus,
-        busy: !!eligibility.busy,
-        availableAt: eligibility.availableAt || null,
-        waitReason: eligibility.waitReason || null,
-        cooldownReason: state?.cooldown_reason || null,
-        quotaRequest,
-        signal,
-        ownerScope,
-        keyScope,
-        exec: this.executionContext(vm, accountId),
-      })
-    }
-    return candidates
-  }
-  async checkEligibility({
-    vm,
-    accountId,
-    state,
-    account,
-    model,
-    now,
-    signal,
-    pinned = false,
-    quotaRequest = null,
-    workerStatus: knownHealth = undefined,
-    admission = false,
-  }) {
-    // sub2api IsSchedulable: rate_limit_reset_at / overload_until gate before any
-    // passive Extra reading or health hop. Pins are diagnostics and still reach the slot.
-    const hardBlock = pinned ? null : hardBlockOf(state, now)
-    if (hardBlock) return { ok: false, reason: hardBlock.reason, until: hardBlock.until }
-    let circuitProbeUntil = null
-    if (!pinned) {
-      const circuit = await this.unitCircuit?.inspect?.(accountId, now)
-      if (circuit?.reason === 'circuit_open') return { ok: false, reason: circuit.reason, until: circuit.until }
-      if (circuit?.reason === 'circuit_probe') circuitProbeUntil = circuit.until
-    }
-    const gate = await evaluateSlotGate(vm)
-    if (!gate.ok && gate.reason !== 'no_credential') {
-      // Master pin may test a slot taken out of the pool, but SOCKS is still mandatory.
-      if (!(pinned && gate.reason === 'vm_unschedulable')) return gate
-    }
-    if (!slotHasBoundProxy(vm)) return { ok: false, reason: 'proxy_required' }
-    const workerProxyEndpoint = this.projectRoot ? readWorkerProxyEndpoint(this.projectRoot, vm.id) : undefined
-    const egressMode = this.projectRoot ? readWorkerEgressMode(this.projectRoot, vm.id) : ''
-    const proxySync = evaluateProxySync({ vm, workerProxyEndpoint, egressMode })
-    if (!proxySync.ok) {
-      if (
-        this.projectRoot &&
-        isSlotProxyDesynced(vm, this.projectRoot) &&
-        vm.unschedulable?.reason !== 'proxy_desynced'
-      ) {
-        await markUnschedulable(this.projectRoot, vm.id, 'proxy_desynced')
-      }
-      return proxySync
-    }
-    let headroom = null
-    if (!pinned) {
-      // Panel switch is vm.schedulable (evaluateSlotGate). accounts.schedulable
-      // is a legacy column nothing writes; a leftover 0 must not hide a slot
-      // the panel still shows as participating.
-      if (account && account.status !== 'active') {
-        return { ok: false, reason: 'account_disabled' }
-      }
-      const modelGate = await slotAllowsModel({ vm, account, model })
-      if (!modelGate.ok) return modelGate
-      if (account) {
-        // Only repair an actual stale projection. A healthy candidate must not
-        // write account/filesystem state as a side effect of being considered.
-        if (
-          !admission &&
-          (isLeftoverQuotaScheduleOff(vm) ||
-            state?.cooldown_reason ||
-            vm.claude?.temp_unschedulable_reason ||
-            vm.temp_unschedulable_reason)
-        ) {
-          await this.syncQuotaSchedule(vm, account, state)
-          state = await this.runtimeRepo.get(accountId)
-        }
-        if (this.projectRoot) {
-          const live = getVm(this.projectRoot, vm.id)
-          if (live) {
-            vm.schedulable = live.schedulable
-            vm.schedule_disabled_reason = live.schedule_disabled_reason
-            vm.schedule_manual = live.schedule_manual
-            vm.schedule_off = live.schedule_off
-            vm.unschedulable = live.unschedulable
-            vm.schedule_hold = live.schedule_hold
-            vm.claude = live.claude || vm.claude
-            vm.temp_unschedulable_until = live.temp_unschedulable_until
-            vm.temp_unschedulable_reason = live.temp_unschedulable_reason
-          }
-        }
-        const policy = this.accountQuota?.policyFor?.(account, { tier: vmTierOf(vm) }) || null
-        const lastUsedAt = this.lastUsed.get(accountId) || state?.last_used_at || null
-        const quota = account.unified
-          ? {
-              ...listQuotaFromHeaders(account.unified, { now }),
-              last_used_at: lastUsedAt,
-              last_probe: account.last_probe || account.unified.last_probe,
-              probe_source: account.unified.source,
-            }
-          : {}
-        const ev = evaluateAccount({
-          vm,
-          account: { ...account, last_used_at: lastUsedAt },
-          hasToken: !!(vm?.claude?.has_access || vm?.has_token),
-          hasRefresh: hasRefreshPresence(vm?.claude) || !!vm?.has_refresh,
-          schedulable: vm.schedulable !== false,
-          scheduleDisabledReason: vm.schedule_disabled_reason || null,
-          lastProbe: account.last_probe || account.unified?.last_probe || null,
-          probeSource: account.unified?.source || account.last_probe?.source || null,
-          workerLastError: account.worker_status?.last_error || vm.claude?.refresh_error,
-          refreshError: vm.claude?.refresh_error,
-          expiresAt: vm.claude?.expires_at || vm.expires_at || null,
-          refreshedAt: vm.claude?.refreshed_at || vm.refreshed_at || null,
-          workerCredential: account.worker_status?.credential || null,
-          quota,
-          policy,
-          cooldownUntil:
-            state?.cooldown_until || vm.claude?.temp_unschedulable_until || vm.temp_unschedulable_until || null,
-          cooldownReason:
-            state?.cooldown_reason || vm.claude?.temp_unschedulable_reason || vm.temp_unschedulable_reason || null,
-          now,
-        })
-        if (!ev.accept) {
-          if (ev.key === 'cool') {
-            // cooldown is a wait, not a hard skip — handled below
-          } else {
-            return { ok: false, reason: ev.reason || ev.key || 'account_gated' }
-          }
-        }
-        headroom = budgetHeadroom({ account: { ...account, last_used_at: lastUsedAt }, quota, policy, now })
-      }
-      // Operator-set working window: outside it the slot simply is not a
-      // candidate. Checked after the model / account gates so only a slot that
-      // would otherwise serve feeds the pool's rest_until (Retry-After), and
-      // before the worker health hop. Pins are diagnostics and still reach the slot.
-      const rest = evaluateActiveHours(activeHoursOf(vm), now, vm.timezone)
-      if (!rest.active) return { ok: false, reason: 'rest_period', until: rest.until }
-    }
-    const workerStatus =
-      knownHealth === undefined
-        ? await this.getWorkerHealth(this.executionContext(vm, accountId), { signal, state })
-        : knownHealth
-    // Health probing is asynchronous. Re-read time before applying cooldown
-    // and credential gates, otherwise a cooldown that expired during the hop
-    // can be re-enqueued with an already-past wakeup and lose its notification.
-    const eligibilityNow = Date.now()
-    const cred = evaluateCredentialEligibility({ vm, workerStatus, now: eligibilityNow })
-    if (!cred.ok) return cred
-    if (isLeftoverGrantRevokeRuntime(state, vm)) {
-      try {
-        await this.runtimeRepo?.clearGrantRevokeCooldown?.(accountId, { vmId: vm.id })
-      } catch {}
-      state = viewRuntimeWithoutLeftoverRevoke(state, vm)
-    }
-    // Setup Token has no refresh by design. A prior pin/test 401 parks
-    // oauth_no_refresh forever; master pin must still be able to retry.
-    const leftoverNoRefreshPark = pinned && String(state?.cooldown_reason || '') === 'oauth_no_refresh'
-    if (leftoverNoRefreshPark) {
-      try {
-        await this.runtimeRepo?.clearGrantRevokeCooldown?.(accountId, { vmId: vm.id })
-      } catch {}
-      state = {
-        ...state,
-        status: 'ready',
-        cooldown_until: null,
-        cooldown_reason: null,
-      }
-    }
-    if (isCredentialRuntimeBlocked(state, eligibilityNow, vm)) return { ok: false, reason: 'credential_blocked' }
-    const fallbackCap = parseConcurrency(this.config.default_max_per_account, 2)
-    const maxConcurrency = this.effectiveMaxConcurrency(vm, account, fallbackCap)
-    if (maxConcurrency <= 0) return { ok: false, reason: 'concurrency_disabled' }
-    let busy = false
-    let availableAt = null
-    let waitReason = null
-    const markWait = (reason, until = null) => {
-      busy = true
-      waitReason = waitReason || reason
-      const next = Number(until) || 0
-      if (next > eligibilityNow) availableAt = availableAt ? Math.min(availableAt, next) : next
-    }
-    if (state && cooldownActive(state.cooldown_until, eligibilityNow) && !leftoverNoRefreshPark) {
-      markWait('account_cooldown', state.cooldown_until)
-    }
-    const modelKey = normalizeModel(model)
-    for (const key of modelCooldownKeys(modelKey)) {
-      const modelState = state?.model_states?.[key]
-      if (modelState && cooldownActive(modelState.cooldown_until, eligibilityNow)) {
-        markWait(key === FABLE_FAMILY_KEY ? 'fable_cooldown' : 'model_cooldown', modelState.cooldown_until)
-      }
-    }
-    if (isFableModel(modelKey) && this.accountQuota?.fableWindowLimited?.(accountId, eligibilityNow, account)) {
-      const until = this.accountQuota.fableWindowResetAt?.(accountId, account)
-      markWait('fable_quota', until)
-    }
-    if (this.accountQuota?.weeklySplitOf) {
-      const split = this.accountQuota.weeklySplitOf(accountId, account)
-      const reason = splitBlocksModel(split, modelKey)
-      if (reason) {
-        const until = this.accountQuota.weeklySplitResetAt?.(
-          accountId,
-          reason === 'fable_split' ? 'fable' : 'regular',
-          account,
-        )
-        markWait(reason, until)
-      }
-    }
-    const inflight = this.inflight.get(accountId) || 0
-    if (circuitProbeUntil) markWait('circuit_probe', circuitProbeUntil)
-    if (inflight >= maxConcurrency) markWait('concurrency_limit')
-    const fableCap = Number(this.config.fable_max_per_account)
-    if (isFableModel(modelKey) && Number.isFinite(fableCap) && fableCap > 0) {
-      const familyInflight = this.familyInflight(accountId, FABLE_FAMILY_KEY)
-      if (familyInflight >= fableCap) markWait('fable_concurrency')
-    }
-    let gateZone = null
-    if (this.accountQuota && !pinned) {
-      const quotaGate = this.accountQuota.canAccept(accountId, { tier: vmTierOf(vm), quotaRequest, account })
-      if (!quotaGate.ok) {
-        if (quotaGate.reason === 'concurrency_limit') markWait('concurrency_limit')
-        else if (quotaGate.reason === 'rpm_limit') markWait('rpm_limit', quotaGate.detail?.reset_at)
-        else if (quotaGate.reason === 'quota_band_inflight') markWait('quota_band_inflight')
-        else return { ok: false, reason: quotaGate.reason || 'quota_gate' }
-      }
-      gateZone = this.accountQuota.gateZoneOf?.(accountId, { tier: vmTierOf(vm), account }) || null
-    }
-    // A sticky preference must not bypass exhausted kernel recovery.
-    if (kernelFaults.has(vm.id)) return { ok: false, reason: 'kernel_faulted' }
-    // Node offline or asleep: the relay has no link behind it, a pick would only fail. Back on reconnect.
-    if (!vmNodeReady(vm)) return { ok: false, reason: 'node_offline' }
-    if (rustKernelBusy(workerStatus)) {
-      markWait('slot_busy')
-    } else if (workerStatus && rustKernelProcessUp(workerStatus) && !rustKernelReachable(workerStatus)) {
-      return { ok: false, reason: 'worker_unhealthy' }
-    }
-    return { ok: true, account, workerStatus, busy, availableAt, waitReason, headroom, gateZone }
+  seatCapForVm(vm) {
+    const routing = typeof this.getRouting === 'function' ? this.getRouting() || {} : {}
+    return seatCapOf(vm, this.config.default_session_slots, this.capacityOptionsForVm(vm, routing), routing)
   }
 
   executionContext(vm, accountId) {
@@ -1388,21 +545,280 @@ export class PoolScheduler extends EventEmitter {
     }
   }
 
-  async getWorkerHealth(exec, { signal = undefined, state = null } = {}) {
+  /**
+   * Materialize a Node execution candidate object from a Rust `SelectedNodeInfo` response.
+   */
+  resolveCandidateForNode(
+    selectedNode,
+    {
+      model = '',
+      resolvedPoolId = null,
+      promptPolicy = null,
+      leaseId = null,
+      leaseTtlMs = null,
+      stoodIn = false,
+      preserveMachineHome = false,
+      priorNodeKey = null,
+      priorGeneration = 0,
+      keepSessionPin = false,
+      parentNodeKey = null,
+      resetGeneration = 0,
+      stickyGeneration = 0,
+      sessionGateWaitMs = 0,
+      explain = null,
+      quotaRequest = null,
+      release = null,
+      vm: preloadedVm = null,
+    } = {},
+  ) {
+    const vmId = String(selectedNode?.node_id || '')
+    let vm = preloadedVm || null
+    if (!vm && this.projectRoot && vmId) {
+      try {
+        vm = getVm(this.projectRoot, vmId)
+      } catch {
+        vm = null
+      }
+    }
+    const accountId = vm ? accountIdOf(vm, this.projectRoot) : vmId
+    const exec = vm && this.projectRoot ? this.executionContext(vm, accountId) : null
+    const state = accountId ? this._getRuntimeStateCached(accountId) : null
+    const workerStatus = this.healthCache.get(vmId)?.value || state?.worker_status || null
+    const schedulingMs = Number.isFinite(Number(explain?.decide_us)) ? Math.round(Number(explain.decide_us) / 1000) : 0
+    return {
+      ok: true,
+      vmId,
+      accountId,
+      vm,
+      exec,
+      state,
+      workerStatus,
+      model,
+      nodeKey: selectedNode?.node_key || formatNodeKey('claude_vm', vmId),
+      leaseId,
+      leaseTtlMs,
+      resolvedPoolId,
+      promptPolicy,
+      stoodIn: stoodIn === true,
+      preserveMachineHome: preserveMachineHome === true,
+      priorNodeKey: priorNodeKey || null,
+      priorGeneration: Number(priorGeneration) || 0,
+      keepSessionPin: keepSessionPin === true,
+      parentNodeKey: parentNodeKey || null,
+      resetGeneration: Number(resetGeneration) || 0,
+      stickyGeneration: Number(stickyGeneration) || 0,
+      explain,
+      selectionReason: explain?.affinity?.why || 'rust-scheduler',
+      waitMs: Number(sessionGateWaitMs) || 0,
+      queueWaitMs: Number(sessionGateWaitMs) || 0,
+      schedulingMs,
+      quotaRequest,
+      release: typeof release === 'function' ? release : () => {},
+    }
+  }
+
+  /**
+   * Acquire a Claude VM slot strictly via Rust `kin-scheduler` (Fail-Closed 503 on outage).
+   */
+  async selectAndReserve(args = {}) {
+    const rt = this.requireSchedulerRuntime(args.schedulerRuntime)
+    const excludedKeys = []
+    if (args.excluded) {
+      for (const item of args.excluded) {
+        const s = String(item || '').trim()
+        if (!s) continue
+        excludedKeys.push(s.includes(':') ? s : formatNodeKey('claude_vm', s))
+      }
+    }
+    const originPoolId =
+      args.originPoolId || args.poolAccess?.effectivePool?.id || args.keyScope?.vm_pool_id || VIRTUAL_POOL_IDS.claude
+    const sessionId =
+      args.inboundIdentity?.sessionId || (args.stickyKey ? String(args.stickyKey) : '') || crypto.randomUUID()
+    const isManagedPool = Boolean(args.poolAccess && args.poolAccess.legacy === false)
+    const acquireParams = {
+      requestId: args.requestId || crypto.randomUUID(),
+      attemptNo: Number(args.attemptNo) || 1,
+      originPoolId,
+      jevDowngradePoolId: args.jevDowngradePoolId || null,
+      apiKeyScope: args.apiKeyScope || undefined,
+      apiKeyRecord: args.apiKeyRecord || null,
+      apiKeyKind: args.apiKeyKind || null,
+      poolAccess: args.poolAccess || null,
+      ownerScope: args.ownerScope || PLATFORM_SCOPE,
+      allowedNodeKeys: isManagedPool ? undefined : allowedClaudeNodeKeysFromScope(args.keyScope),
+      nodeTypes: ['claude_vm'],
+      model: String(args.model || ''),
+      modelFamily: inferModelFamily(args.model, 'anthropic'),
+      protocol: args.protocol || 'anthropic.messages',
+      machineId: args.inboundIdentity?.machineId || args.stickyDeviceId || null,
+      sessionId,
+      sessionIdSource: args.inboundIdentity?.sessionSource || null,
+      parentSessionId: args.inboundIdentity?.parentSessionId || args.rootSessionId || null,
+      isEphemeralProbe: Boolean(
+        args.isEphemeralProbe || args.skipSessionSlot || args.inboundIdentity?.isEphemeralProbe,
+      ),
+      noQueue: args.allowWait === false || args.noQueue === true,
+      isAdminDiagnostic: Boolean(args.isAdminDiagnostic || args.pinVmId),
+      pinNodeKey: args.pinVmId ? formatNodeKey('claude_vm', args.pinVmId) : null,
+      excludeNodes: excludedKeys,
+      quotaRequest: args.quotaRequest || null,
+      ...(args.sessionAffinityFirst !== undefined ? { sessionAffinityFirst: args.sessionAffinityFirst } : {}),
+    }
+    let acquired
+    try {
+      acquired = await rt.acquireNode(acquireParams, { signal: args.signal })
+    } catch (err) {
+      if (err?.name === 'AbortError' || err?.code === 'ABORT_ERR' || args.signal?.aborted) {
+        throw makeAbortError()
+      }
+      if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
+        throw err
+      }
+      if (err instanceof SchedulerApiError) {
+        return {
+          ok: false,
+          reason: err.code,
+          status: err.status,
+          message: err.message,
+          retry_after_ms: err.retryAfterSec != null ? err.retryAfterSec * 1000 : null,
+          explain: err.explain || null,
+        }
+      }
+      throw err
+    }
+
+    const vmId = acquired.selected_node.node_id
+    let vm = null
+    if (this.projectRoot && vmId) {
+      try {
+        vm = getVm(this.projectRoot, vmId)
+      } catch {
+        vm = null
+      }
+    }
+    const accountId = vm ? accountIdOf(vm, this.projectRoot) : vmId
+    this.bumpInflight(accountId, vmId, 1)
+    let released = false
+    const release = (payload = { outcome: 'ok' }) => {
+      if (released) return
+      released = true
+      this.bumpInflight(accountId, vmId, -1)
+      void rt.releaseLease(acquired.lease_id, payload).catch(() => {})
+    }
+    return this.resolveCandidateForNode(acquired.selected_node, {
+      vm,
+      model: args.model,
+      resolvedPoolId: acquired.resolved_pool_id,
+      promptPolicy: acquired.prompt_policy,
+      leaseId: acquired.lease_id,
+      leaseTtlMs: acquired.lease_ttl_ms,
+      stoodIn: acquired.stood_in,
+      preserveMachineHome: acquired.preserve_machine_home,
+      priorNodeKey: acquired.prior_node_key || null,
+      priorGeneration: Number(acquired.prior_generation) || 0,
+      keepSessionPin: acquired.keep_session_pin === true,
+      parentNodeKey: acquired.parent_node_key || null,
+      resetGeneration: Number(acquired.reset_generation) || 0,
+      stickyGeneration: Number(acquired.sticky_generation) || 0,
+      sessionGateWaitMs: acquired.session_gate_wait_ms,
+      explain: acquired.explain,
+      quotaRequest: args.quotaRequest,
+      release,
+    })
+  }
+
+  /**
+   * Pure read-only dry-run account peek strictly via Rust `/internal/v1/schedule/explain`.
+   * Never reserves slots and never blocks `SessionGate`.
+   */
+  async peekAccount({
+    model = '',
+    stickyKey = null,
+    inboundIdentity = null,
+    originPoolId = null,
+    signal,
+    ownerScope = PLATFORM_SCOPE,
+    keyScope = null,
+    apiKeyRecord = null,
+    apiKeyKind = null,
+    poolAccess = null,
+    schedulerRuntime = null,
+    pinVmId = null,
+    isAdminDiagnostic = false,
+  } = {}) {
+    const rt = this.requireSchedulerRuntime(schedulerRuntime)
+    const resolvedOriginPoolId =
+      originPoolId || poolAccess?.effectivePool?.id || keyScope?.vm_pool_id || VIRTUAL_POOL_IDS.claude
+    const explainRes = await rt.explainDispatch(
+      {
+        requestId: `peek_${crypto.randomBytes(6).toString('hex')}`,
+        originPoolId: resolvedOriginPoolId,
+        apiKeyRecord,
+        apiKeyKind,
+        poolAccess,
+        ownerScope,
+        allowedNodeKeys:
+          poolAccess && poolAccess.legacy === false ? undefined : allowedClaudeNodeKeysFromScope(keyScope),
+        nodeTypes: ['claude_vm'],
+        model: String(model || ''),
+        modelFamily: inferModelFamily(model, 'anthropic'),
+        protocol: 'anthropic.messages',
+        machineId: inboundIdentity?.machineId || null,
+        sessionId: inboundIdentity?.sessionId || (stickyKey ? String(stickyKey) : crypto.randomUUID()),
+        isEphemeralProbe: true,
+        noQueue: true,
+        ...(pinVmId
+          ? {
+              pinNodeKey: formatNodeKey('claude_vm', pinVmId),
+              isAdminDiagnostic: isAdminDiagnostic !== false,
+            }
+          : {}),
+      },
+      { signal },
+    )
+    if (!explainRes?.ok || !explainRes.selected_node) {
+      return {
+        ok: false,
+        code: explainRes?.error_code || 'no_eligible_accounts',
+        retry_after_ms: null,
+        explain: explainRes?.explain || null,
+      }
+    }
+    return this.resolveCandidateForNode(explainRes.selected_node, {
+      model,
+      resolvedPoolId: explainRes.resolved_pool_id,
+      promptPolicy: explainRes.prompt_policy,
+      stoodIn: explainRes.stood_in,
+      preserveMachineHome: explainRes.preserve_machine_home,
+      priorNodeKey: explainRes.prior_node_key || null,
+      priorGeneration: Number(explainRes.prior_generation) || 0,
+      keepSessionPin: explainRes.keep_session_pin === true,
+      parentNodeKey: explainRes.parent_node_key || null,
+      resetGeneration: Number(explainRes.reset_generation) || 0,
+      stickyGeneration: Number(explainRes.sticky_generation) || 0,
+      explain: explainRes.explain,
+    })
+  }
+
+  async getWorkerHealth(exec, { signal = undefined, state = null, dataPath = vmNodeDataPath(exec.vm) } = {}) {
     if (signal?.aborted) throw makeAbortError()
-    if (typeof this.workerHealth !== 'function') return { ok: true, source: 'scheduler-no-health-provider' }
+    if (typeof this.workerHealth !== 'function') {
+      return dataPath === 'direct' ? null : { ok: true, source: 'scheduler-no-health-provider' }
+    }
     const cached = this.healthCache.get(exec.vmId)
     if (
       cached &&
+      cached.dataPath === dataPath &&
       cached.accountId === exec.accountId &&
       Number(state?.credential_generation || 0) <= cached.generation &&
       Date.now() - cached.at < this.config.worker_health_ttl_ms
-    )
+    ) {
       return cached.value
-    const flightKey = `${exec.vmId}:${exec.accountId}`
+    }
+    const flightKey = `${exec.vmId}:${exec.accountId}:${dataPath}`
     let flight = this.healthFlights.get(flightKey)
     if (!flight) {
-      flight = this.refreshWorkerHealth(exec, state).finally(() => {
+      flight = this.refreshWorkerHealth(exec, state, dataPath).finally(() => {
         if (this.healthFlights.get(flightKey) === flight) this.healthFlights.delete(flightKey)
       })
       this.healthFlights.set(flightKey, flight)
@@ -1419,13 +835,32 @@ export class PoolScheduler extends EventEmitter {
     })
   }
 
-  async refreshWorkerHealth(exec, state) {
+  async refreshWorkerHealth(exec, state, dataPath = vmNodeDataPath(exec.vm)) {
     const now = Date.now()
+    const timeoutMs = dataPath === 'direct' ? GATE_DIAL_TIMEOUT_MS + 1500 : WORKER_HEALTH_TIMEOUT_MS
     let value
     try {
-      value = await this.workerHealth(exec, {})
+      value = await this.workerHealth(exec, { timeoutMs })
     } catch (error) {
       value = { ok: false, error: String(error.message || error) }
+    }
+    if (dataPath !== vmNodeDataPath(exec.vm)) return value
+    const held = this._holdHealthThroughMiss(exec, dataPath, value, now, timeoutMs)
+    if (held) return held
+    if (
+      (dataPath === 'direct' && !directWorkerAnswered(value)) ||
+      (dataPath === 'ssh' && value?.status === 0 && value.ok !== true)
+    ) {
+      if (this.healthCache.get(exec.vmId)?.dataPath === dataPath) this.healthCache.delete(exec.vmId)
+      this.workerUnreachable.set(exec.vmId, { at: Date.now(), dataPath })
+      this.schedulerRuntime?.enqueueTelemetry?.([
+        {
+          node_key: formatNodeKey('claude_vm', exec.vmId),
+          schedulable: false,
+          unschedulable_reason: 'worker_unhealthy',
+        },
+      ])
+      return value
     }
     if (this.runtimeRepo && exec.accountId) {
       const prev = state
@@ -1460,8 +895,6 @@ export class PoolScheduler extends EventEmitter {
         } catch {}
       }
       if (value?.ok && (value?.credential?.has_access || value?.credential?.has_refresh) && exec.vmId) {
-        // A live worker ticket does not reopen 不可调度: only an operator action does.
-        // Leftover TTL must not wipe a 401 park. Only a newer generation is a rotation.
         if (prevGen > 0 && nextGen > prevGen) {
           await this.clearAuthCooldownFor(exec.vmId, exec.accountId)
           try {
@@ -1470,20 +903,65 @@ export class PoolScheduler extends EventEmitter {
         }
       }
     }
+    this.workerUnreachable.delete(exec.vmId)
     this.healthCache.set(exec.vmId, {
       at: Date.now(),
       value,
+      dataPath,
       accountId: exec.accountId,
       generation: Math.max(Number(state?.credential_generation) || 0, Number(value?.credential?.generation) || 0),
     })
+    const busy = Boolean(rustKernelBusy(value))
+    this.schedulerRuntime?.enqueueTelemetry?.([
+      {
+        node_key: formatNodeKey('claude_vm', exec.vmId),
+        schedulable: Boolean(value?.ok || busy),
+        unschedulable_reason: value?.ok || busy ? null : 'worker_unhealthy',
+        kernel_busy: busy,
+        runtime_max_concurrency: extractKernelMaxConcurrency(value),
+      },
+    ])
     return value
+  }
+
+  /**
+   * A probe that got no answer at all (`status: 0`: timeout, connect error) is weak evidence while the
+   * slot answered healthy moments ago. When this process's event loop stalls for a few seconds, every
+   * in-flight probe times out together and the whole pool would drop to `worker_unhealthy` for one
+   * round, answering requests with "no available account" although every worker is fine.
+   * Returns the last healthy reading to keep (caches and telemetry untouched), or null to record `value`:
+   * - a probe whose timeout fired late (the loop was blocked) does not count as a miss;
+   * - otherwise up to WORKER_HEALTH_MISS_GRACE consecutive misses are held;
+   * - nothing is held once the last healthy reading is older than the gate's own window (ttl × 6).
+   */
+  _holdHealthThroughMiss(exec, dataPath, value, startedAt, timeoutMs) {
+    if (value?.ok === true || Number(value?.status) !== 0) {
+      this.healthMisses.delete(exec.vmId)
+      return null
+    }
+    const ttl = Math.max(1000, Number(this.config?.worker_health_ttl_ms) || 5000)
+    const cached = this.healthCache.get(exec.vmId)
+    const healthyBefore =
+      cached &&
+      cached.dataPath === dataPath &&
+      cached.accountId === exec.accountId &&
+      cached.value?.ok === true &&
+      Date.now() - cached.at <= ttl * 6
+    const stalled = Date.now() - startedAt >= timeoutMs + WORKER_HEALTH_STALL_SLACK_MS
+    const misses = (this.healthMisses.get(exec.vmId) || 0) + (stalled ? 0 : 1)
+    if (!healthyBefore || misses > WORKER_HEALTH_MISS_GRACE) {
+      this.healthMisses.delete(exec.vmId)
+      return null
+    }
+    this.healthMisses.set(exec.vmId, misses)
+    return cached.value
   }
 
   startMaintenance() {
     if (this.maintenanceTimer) return
     this.maintenanceStopped = false
     const tick = () => {
-      if (this.maintenanceFlight) return
+      if (this.maintenanceStopped || this.maintenanceFlight) return
       this.maintenanceFlight = this.maintain()
         .catch((error) => {
           console.error('[pool-maintenance]', error.message)
@@ -1494,40 +972,431 @@ export class PoolScheduler extends EventEmitter {
     }
     this.maintenanceTimer = setInterval(tick, Math.max(1000, this.config.worker_health_ttl_ms))
     this.maintenanceTimer.unref()
-    tick()
+    this.maintenanceKickoff = setImmediate(() => {
+      this.maintenanceKickoff = null
+      tick()
+    })
+    this.maintenanceKickoff.unref?.()
   }
 
   stopMaintenance() {
+    if (this.maintenanceKickoff) {
+      clearImmediate(this.maintenanceKickoff)
+      this.maintenanceKickoff = null
+    }
     clearInterval(this.maintenanceTimer)
     this.maintenanceTimer = null
     this.maintenanceStopped = true
   }
 
+  async _writeHeartbeatsPgAsync(pgPool, batch) {
+    if (!batch.length) return
+    const nowIso = new Date().toISOString()
+    const accountIds = []
+    const vmIds = []
+    const statuses = []
+    const hbAts = []
+    const workerStatuses = []
+    const credGens = []
+    const refreshStatuses = []
+    const updatedAts = []
+    for (const u of batch) {
+      accountIds.push(String(u.account_id))
+      vmIds.push(String(u.vm_id || u.account_id))
+      statuses.push(String(u.status || 'unknown'))
+      hbAts.push(u.worker_heartbeat_at != null ? Math.trunc(Number(u.worker_heartbeat_at) || 0) : null)
+      workerStatuses.push(u.worker_status != null ? JSON.stringify(u.worker_status) : null)
+      credGens.push(Math.trunc(Number(u.credential_generation) || 0))
+      refreshStatuses.push(u.refresh_status ?? null)
+      updatedAts.push(nowIso)
+    }
+    await pgPool.query(
+      `INSERT INTO account_runtime (
+        account_id, vm_id, status, worker_heartbeat_at, worker_status_json,
+        credential_generation, refresh_status, updated_at
+      )
+      SELECT * FROM UNNEST(
+        $1::text[], $2::text[], $3::text[], $4::bigint[], $5::text[],
+        $6::bigint[], $7::text[], $8::text[]
+      )
+      ON CONFLICT (account_id) DO UPDATE SET
+        status = CASE
+          WHEN account_runtime.status IN ('disabled', 'cooldown', 'rate_limited')
+          THEN account_runtime.status
+          ELSE EXCLUDED.status
+        END,
+        worker_heartbeat_at = EXCLUDED.worker_heartbeat_at,
+        worker_status_json = EXCLUDED.worker_status_json,
+        credential_generation = GREATEST(account_runtime.credential_generation, EXCLUDED.credential_generation),
+        refresh_status = EXCLUDED.refresh_status,
+        updated_at = EXCLUDED.updated_at
+      WHERE COALESCE(account_runtime.worker_heartbeat_at, 0) <= EXCLUDED.worker_heartbeat_at`,
+      [accountIds, vmIds, statuses, hbAts, workerStatuses, credGens, refreshStatuses, updatedAts],
+    )
+    for (const u of batch) {
+      const prev = this._pgRuntimeStateCache.get(u.account_id) || { account_id: u.account_id, vm_id: u.vm_id }
+      const preserveStatus = ['disabled', 'cooldown', 'rate_limited'].includes(prev.status)
+      this._pgRuntimeStateCache.set(u.account_id, {
+        ...prev,
+        vm_id: u.vm_id || prev.vm_id,
+        status: preserveStatus ? prev.status : u.status,
+        worker_heartbeat_at: u.worker_heartbeat_at,
+        worker_status: u.worker_status,
+        credential_generation: Math.max(Number(prev.credential_generation) || 0, Number(u.credential_generation) || 0),
+        refresh_status: u.refresh_status,
+        updated_at: nowIso,
+      })
+    }
+  }
+
+  async _clearExpiredPgAsync(pgPool, now = Date.now()) {
+    const nowIso = new Date(now).toISOString()
+    let changed = false
+    const accRes = await pgPool.query(
+      `UPDATE accounts
+      SET
+        temp_unschedulable_until = CASE
+          WHEN temp_unschedulable_until IS NOT NULL AND temp_unschedulable_until <= $1::text THEN NULL
+          ELSE temp_unschedulable_until
+        END,
+        temp_unschedulable_reason = CASE
+          WHEN temp_unschedulable_until IS NOT NULL AND temp_unschedulable_until <= $1::text THEN NULL
+          ELSE temp_unschedulable_reason
+        END,
+        rate_limit_reset_at = CASE
+          WHEN rate_limit_reset_at IS NOT NULL AND rate_limit_reset_at <= $1::text THEN NULL
+          ELSE rate_limit_reset_at
+        END,
+        overload_until = CASE
+          WHEN overload_until IS NOT NULL AND overload_until <= $1::text THEN NULL
+          ELSE overload_until
+        END,
+        updated_at = $1::text
+      WHERE (temp_unschedulable_until IS NOT NULL AND temp_unschedulable_until <= $1::text)
+         OR (rate_limit_reset_at IS NOT NULL AND rate_limit_reset_at <= $1::text)
+         OR (overload_until IS NOT NULL AND overload_until <= $1::text)
+      RETURNING id, (temp_unschedulable_until IS NULL) AS cooldown_cleared`,
+      [nowIso],
+    )
+    const clearedIds = (accRes?.rows || []).map((r) => r.id).filter(Boolean)
+    if (clearedIds.length > 0) {
+      changed = true
+      await pgPool.query(
+        `UPDATE account_runtime
+        SET status = 'ready', updated_at = $2::text
+        WHERE account_id = ANY($1::text[]) AND status IN ('cooldown', 'rate_limited')`,
+        [clearedIds, nowIso],
+      )
+      for (const id of clearedIds) {
+        const cached = this._pgRuntimeStateCache.get(id)
+        if (cached) {
+          this._pgRuntimeStateCache.set(id, {
+            ...cached,
+            status: cached.status === 'disabled' ? 'disabled' : 'ready',
+            cooldown_until: null,
+            cooldown_reason: null,
+            rate_limit_reset_at:
+              cached.rate_limit_reset_at && cached.rate_limit_reset_at <= now ? null : cached.rate_limit_reset_at,
+            overload_until: cached.overload_until && cached.overload_until <= now ? null : cached.overload_until,
+          })
+        }
+      }
+    }
+
+    const rtRes = await pgPool.query(
+      `SELECT account_id, model_states_json
+      FROM account_runtime
+      WHERE model_states_json IS NOT NULL AND model_states_json <> '' AND model_states_json <> '{}'`,
+    )
+    const modIds = []
+    const modJsons = []
+    for (const row of rtRes?.rows || []) {
+      const models = parseJsonSafe(row.model_states_json, {})
+      if (!models || typeof models !== 'object') continue
+      let rowChanged = false
+      for (const [model, modelState] of Object.entries(models)) {
+        if (modelState?.cooldown_until && Number(modelState.cooldown_until) <= now) {
+          delete models[model]
+          rowChanged = true
+        }
+      }
+      if (rowChanged) {
+        modIds.push(String(row.account_id))
+        modJsons.push(JSON.stringify(models))
+        const cached = this._pgRuntimeStateCache.get(row.account_id)
+        if (cached) cached.model_states = models
+      }
+    }
+    if (modIds.length > 0) {
+      changed = true
+      await pgPool.query(
+        `UPDATE account_runtime AS r
+        SET model_states_json = v.model_states_json, updated_at = $3::text
+        FROM UNNEST($1::text[], $2::text[]) AS v(account_id, model_states_json)
+        WHERE r.account_id = v.account_id`,
+        [modIds, modJsons, nowIso],
+      )
+    }
+    if (changed) {
+      notifyDbTablesMutated(['accounts', 'account_runtime'])
+    }
+  }
+
+  async _fetchSchedulingSnapshotsPgAsync(pgPool, accountIds) {
+    const out = new Map()
+    const unique = [...new Set((accountIds || []).filter(Boolean).map(String))]
+    if (!unique.length) return out
+    const res = await pgPool.query(
+      `SELECT a.id, a.vm_id, a.email, a.name, a.platform, a.type,
+        a.status, a.schedulable, a.priority, a.rate_multiplier, a.concurrency,
+        a.concurrency_override, a.max_rpm, a.rpm_override, a.requests,
+        a.tokens_in, a.tokens_out, a.cache_read_tokens, a.cache_creation_tokens,
+        a.extra, a.updated_at, a.load_factor, a.last_used_at, a.created_at,
+        a.temp_unschedulable_until, a.temp_unschedulable_reason, a.rate_limited_at,
+        a.rate_limit_reset_at, a.overload_until, a.session_window_start,
+        a.session_window_end, a.session_window_status,
+        r.account_id AS rt_account_id, r.vm_id AS rt_vm_id, r.status AS rt_status,
+        r.updated_at AS rt_updated_at, r.model_states_json, r.credential_generation,
+        r.refresh_status, r.worker_heartbeat_at, r.worker_status_json
+      FROM (SELECT * FROM accounts WHERE id = ANY($1::text[])) a
+      FULL JOIN (SELECT * FROM account_runtime WHERE account_id = ANY($1::text[])) r
+        ON r.account_id = a.id`,
+      [unique],
+    )
+    for (const row of res?.rows || []) {
+      const id = row.id ?? row.rt_account_id
+      if (!id) continue
+      const mapped =
+        typeof this.runtimeRepo?.snapshotRow === 'function'
+          ? this.runtimeRepo.snapshotRow(row)
+          : {
+              account: null,
+              state: {
+                account_id: id,
+                vm_id: row.rt_vm_id ?? row.vm_id ?? null,
+                status: row.rt_status || 'unknown',
+                credential_generation: Number(row.credential_generation) || 0,
+                worker_heartbeat_at: row.worker_heartbeat_at == null ? null : Number(row.worker_heartbeat_at),
+                worker_status: parseJsonSafe(row.worker_status_json),
+                model_states: parseJsonSafe(row.model_states_json, {}),
+              },
+            }
+      out.set(id, mapped)
+      if (mapped?.state) this._pgRuntimeStateCache.set(id, mapped.state)
+    }
+    return out
+  }
+
+  async _markSuccessPgAsync(pgPool, payload) {
+    const nowIso = new Date().toISOString()
+    const lastUsedIso = toIsoMs(payload.last_used_at)
+    await pgPool.query(
+      `INSERT INTO accounts (id, vm_id, name, extra, created_at, updated_at)
+      VALUES ($1, $2, $1, '{}', $3, $3)
+      ON CONFLICT (id) DO NOTHING`,
+      [payload.account_id, payload.vm_id, nowIso],
+    )
+    await pgPool.query(
+      `UPDATE accounts
+      SET
+        vm_id = COALESCE($2, vm_id),
+        last_used_at = COALESCE($3, last_used_at),
+        temp_unschedulable_until = NULL,
+        temp_unschedulable_reason = NULL,
+        updated_at = $4
+      WHERE id = $1`,
+      [payload.account_id, payload.vm_id, lastUsedIso, nowIso],
+    )
+    await pgPool.query(
+      `INSERT INTO account_runtime (
+        account_id, vm_id, status, model_states_json, credential_generation,
+        worker_heartbeat_at, worker_status_json, updated_at
+      )
+      VALUES ($1, $2, 'ready', '{}', 0, $3, $4, $5)
+      ON CONFLICT (account_id) DO UPDATE SET
+        vm_id = COALESCE(EXCLUDED.vm_id, account_runtime.vm_id),
+        status = 'ready',
+        worker_heartbeat_at = GREATEST(COALESCE(account_runtime.worker_heartbeat_at, 0), COALESCE(EXCLUDED.worker_heartbeat_at, 0)),
+        worker_status_json = CASE
+          WHEN EXCLUDED.worker_status_json IS NOT NULL
+            AND COALESCE(EXCLUDED.worker_heartbeat_at, 0) >= COALESCE(account_runtime.worker_heartbeat_at, 0)
+          THEN EXCLUDED.worker_status_json
+          ELSE account_runtime.worker_status_json
+        END,
+        updated_at = EXCLUDED.updated_at`,
+      [
+        payload.account_id,
+        payload.vm_id,
+        payload.worker_heartbeat_at ?? null,
+        payload.worker_status != null ? JSON.stringify(payload.worker_status) : null,
+        nowIso,
+      ],
+    )
+  }
+
+  async _markCooldownPgAsync(pgPool, accountId, { vmId, until, reason, model = null, status = 'cooldown' } = {}) {
+    const nowIso = new Date().toISOString()
+    const untilMs = Number(until) || null
+    const untilIso = toIsoMs(untilMs)
+    const effectiveVmId = vmId || accountId
+    await pgPool.query(
+      `INSERT INTO accounts (id, vm_id, name, extra, created_at, updated_at)
+      VALUES ($1, $2, $1, '{}', $3, $3)
+      ON CONFLICT (id) DO NOTHING`,
+      [accountId, effectiveVmId, nowIso],
+    )
+    if (model) {
+      const cur = await pgPool.query('SELECT model_states_json FROM account_runtime WHERE account_id = $1', [accountId])
+      const models = parseJsonSafe(cur?.rows?.[0]?.model_states_json, {}) || {}
+      models[model] = { status, cooldown_until: untilMs, reason: reason || null, updated_at: nowIso }
+      await pgPool.query(
+        `INSERT INTO account_runtime (account_id, vm_id, status, model_states_json, credential_generation, updated_at)
+        VALUES ($1, $2, 'ready', $3, 0, $4)
+        ON CONFLICT (account_id) DO UPDATE SET
+          vm_id = COALESCE(EXCLUDED.vm_id, account_runtime.vm_id),
+          model_states_json = EXCLUDED.model_states_json,
+          updated_at = EXCLUDED.updated_at`,
+        [accountId, effectiveVmId, JSON.stringify(models), nowIso],
+      )
+    } else {
+      const isRl = /rate_limited|quota_exhausted/i.test(String(reason || ''))
+      await pgPool.query(
+        `UPDATE accounts
+        SET
+          vm_id = COALESCE($2, vm_id),
+          temp_unschedulable_until = $3,
+          temp_unschedulable_reason = $4,
+          rate_limited_at = CASE WHEN $5::boolean THEN $6 ELSE rate_limited_at END,
+          rate_limit_reset_at = CASE WHEN $5::boolean THEN $3 ELSE rate_limit_reset_at END,
+          updated_at = $6
+        WHERE id = $1`,
+        [accountId, effectiveVmId, untilIso, reason || null, isRl, nowIso],
+      )
+      await pgPool.query(
+        `INSERT INTO account_runtime (account_id, vm_id, status, model_states_json, credential_generation, updated_at)
+        VALUES ($1, $2, $3, '{}', 0, $4)
+        ON CONFLICT (account_id) DO UPDATE SET
+          vm_id = COALESCE(EXCLUDED.vm_id, account_runtime.vm_id),
+          status = EXCLUDED.status,
+          updated_at = EXCLUDED.updated_at`,
+        [accountId, effectiveVmId, status, nowIso],
+      )
+    }
+    notifyDbTablesMutated(['accounts', 'account_runtime'])
+  }
+
+  async _rollbackCooldownPgAsync(pgPool, accountId, { vmId, model = null, reason = null } = {}) {
+    const nowIso = new Date().toISOString()
+    const effectiveVmId = vmId || accountId
+    if (model) {
+      const cur = await pgPool.query('SELECT model_states_json FROM account_runtime WHERE account_id = $1', [accountId])
+      const models = parseJsonSafe(cur?.rows?.[0]?.model_states_json, {}) || {}
+      if (!models[model]) return
+      if (reason && models[model].reason && models[model].reason !== reason) return
+      delete models[model]
+      await pgPool.query(
+        `UPDATE account_runtime
+        SET vm_id = COALESCE($2, vm_id), model_states_json = $3, updated_at = $4
+        WHERE account_id = $1`,
+        [accountId, effectiveVmId, JSON.stringify(models), nowIso],
+      )
+    } else {
+      await pgPool.query(
+        `UPDATE accounts
+        SET
+          vm_id = COALESCE($2, vm_id),
+          temp_unschedulable_until = NULL,
+          temp_unschedulable_reason = NULL,
+          updated_at = $4
+        WHERE id = $1
+          AND ($3::text IS NULL OR temp_unschedulable_reason IS NULL OR temp_unschedulable_reason = $3::text)
+          AND COALESCE(temp_unschedulable_reason, '') !~* 'oauth_revoked|oauth_invalid_grant|invalid_grant|token has been revoked|token_revoked|invalidated oauth token|oauth_no_refresh'`,
+        [accountId, effectiveVmId, reason || null, nowIso],
+      )
+      await pgPool.query(
+        `UPDATE account_runtime
+        SET status = 'ready', updated_at = $2
+        WHERE account_id = $1 AND status = 'cooldown'`,
+        [accountId, nowIso],
+      )
+    }
+    notifyDbTablesMutated(['accounts', 'account_runtime'])
+  }
+
   async flushHealthWrites() {
-    if (this.maintenanceStopped) return
+    if (this.maintenanceStopped || (!this.runtimeRepo && !this._resolvePgPool())) return
+    const quietMs = Math.max(0, Number(this.heartbeatQuietWindowMs) || 0)
+    const due = []
     for (const [accountId, update] of this.healthWrites) {
+      const fp = heartbeatFingerprint(update)
+      const now = Number(update?.worker_heartbeat_at) || Date.now()
+      const prev = this._lastWrittenHeartbeats.get(accountId)
+      if (quietMs > 0 && prev && prev.fingerprint === fp && now - prev.at < quietMs) {
+        if (this.healthWrites.get(accountId) === update) this.healthWrites.delete(accountId)
+        continue
+      }
+      due.push({ accountId, update, fp, now })
+    }
+    if (!due.length) return
+    const pgPool = this._resolvePgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      await this._writeHeartbeatsPgAsync(
+        pgPool,
+        due.map((d) => d.update),
+      )
+      for (const { accountId, update, fp, now } of due) {
+        this._lastWrittenHeartbeats.set(accountId, { fingerprint: fp, at: now })
+        if (this.healthWrites.get(accountId) === update) this.healthWrites.delete(accountId)
+      }
+      return
+    }
+    for (const { accountId, update, fp, now } of due) {
       await this.runtimeRepo.writeHeartbeat(update)
+      this._lastWrittenHeartbeats.set(accountId, { fingerprint: fp, at: now })
       if (this.healthWrites.get(accountId) === update) this.healthWrites.delete(accountId)
     }
   }
 
   async maintain() {
-    await this.flushHealthWrites()
     const now = Date.now()
-    if (!this.lastCleanupAt || now - this.lastCleanupAt >= 30000) {
-      await this.runtimeRepo.clearExpired(now)
-      await this.stickyRouter?.repo?.purgeExpired(now)
+    const cleanupDue = !this.lastCleanupAt || now - this.lastCleanupAt >= 30000
+    const pgPool = this._resolvePgPool()
+    await this.flushHealthWrites()
+    if (cleanupDue) {
+      if (pgPool && typeof pgPool.query === 'function') {
+        await this._clearExpiredPgAsync(pgPool, now)
+      } else {
+        await this.runtimeRepo?.clearExpired?.(now)
+      }
       this.lastCleanupAt = now
     }
+    if (!this.projectRoot) return
+    let cachedSnap = null
+    try {
+      cachedSnap = getCacheRuntime()?.scheduler?.getSchedulingSnapshotSync?.() || null
+    } catch {}
+    const cachedByVmId = cachedSnap?.byVmId instanceof Map ? cachedSnap.byVmId : null
     const vms = listVms(this.projectRoot)
-      .map((summary) => getVm(this.projectRoot, summary.id))
+      .map((summary) => cachedByVmId?.get(summary.id) || getVm(this.projectRoot, summary.id))
       .filter((vm) => vm && vm.schedulable !== false && vm.status === 'running' && !isCodexVm(vm))
-    const snapshots = await this.runtimeRepo.schedulingSnapshot(vms.map((vm) => accountIdOf(vm, this.projectRoot)))
-    for (const vm of vms) {
-      if (this.maintenanceStopped) return
-      const accountId = accountIdOf(vm, this.projectRoot)
-      await this.getWorkerHealth(this.executionContext(vm, accountId), { state: snapshots.get(accountId)?.state })
+    const accountIds = vms.map((vm) => accountIdOf(vm, this.projectRoot))
+    let snapshots =
+      cachedSnap?.byAccountId instanceof Map && cachedSnap.byAccountId.size > 0 ? cachedSnap.byAccountId : null
+    if (!snapshots) {
+      if (pgPool && typeof pgPool.query === 'function') {
+        snapshots = await this._fetchSchedulingSnapshotsPgAsync(pgPool, accountIds)
+      } else {
+        snapshots = (await this.runtimeRepo?.schedulingSnapshot?.(accountIds)) || new Map()
+      }
     }
+    await Promise.allSettled(
+      vms.map((vm) => {
+        if (this.maintenanceStopped || vmNodeDataPath(vm) === 'offline') return null
+        const accountId = accountIdOf(vm, this.projectRoot)
+        return this.getWorkerHealth(this.executionContext(vm, accountId), { state: snapshots.get(accountId)?.state })
+      }),
+    )
+    if (this.maintenanceStopped) return
     await this.flushHealthWrites()
   }
 
@@ -1535,150 +1404,77 @@ export class PoolScheduler extends EventEmitter {
     const ids = [...new Set([accountId, vmId].filter(Boolean))]
     let cleared = false
     for (const id of ids) {
+      this._lastWrittenHeartbeats.delete(id)
       try {
         if (this.runtimeRepo?.clearAuthCooldown?.(id, { vmId })) cleared = true
       } catch {}
     }
-    if (cleared) {
-      try {
-        this.notifyCapacity()
-      } catch {}
+    const unrested = this.unrestVmNode(vmId)
+    if (cleared || unrested) {
+      this.notifyCapacity()
     }
     return cleared
   }
 
-  /** Live ticket after import/login: drop leftover oauth_revoked park. */
   clearGrantRevokeCooldownFor(vmId, accountId = null) {
     const ids = [...new Set([accountId, vmId].filter(Boolean))]
     let cleared = false
     for (const id of ids) {
+      this._lastWrittenHeartbeats.delete(id)
       try {
         if (this.runtimeRepo?.clearGrantRevokeCooldown?.(id, { vmId })) cleared = true
       } catch {}
     }
-    if (cleared) {
-      try {
-        this.notifyCapacity()
-      } catch {}
+    const unrested = this.unrestVmNode(vmId)
+    if (cleared || unrested) {
+      this.notifyCapacity()
     }
     return cleared
   }
 
-  /** Session leaves this VM: drop its alias keys. A device seat lives in the planner, not here. */
-  releaseSticky(bound, stickyKey, stickyKeys) {
-    const keys = Array.isArray(stickyKeys) && stickyKeys.length ? stickyKeys : stickyKey ? [stickyKey] : []
-    for (const key of keys) this.stickyRouter?.unbind?.(key)
+  /** Unconditionally clear any Rust scheduler-side rest/sink window for a Claude VM node. */
+  unrestVmNode(vmId) {
+    if (!vmId || !this.schedulerRuntime?.unrestNode) return false
+    void this.schedulerRuntime.unrestNode(formatNodeKey('claude_vm', vmId)).catch(() => {})
+    return true
   }
 
   /**
-   * The account left the pool for a hard reason (quota, credential): every
-   * conversation pinned to it moves. In-flight leases keep their own release;
-   * seats on it move with the device's next request.
+   * Clear the Rust scheduler-side penalty of a Codex VM node. A revoked grant parks the node
+   * indefinitely (`oauth_revoked`, until = MAX_SAFE_INTEGER); re-authorizing only reset the
+   * JS-side hold, so requests kept failing with `pinned node codex_vm:... is busy` until the
+   * scheduler restarted (#2086). `unrestVmNode` above stays Claude-only on purpose.
    */
+  unrestCodexNode(vmId) {
+    if (!vmId || !this.schedulerRuntime?.unrestNode) return false
+    void this.schedulerRuntime.unrestNode(formatNodeKey('codex_vm', vmId)).catch(() => {})
+    return true
+  }
+
+  /** Rust `node_cooldown` of Claude slots by vm id (see SchedulerRuntime#activeNodePenalties). */
+  nodePenalties(nowMs = Date.now()) {
+    return this.schedulerRuntime?.activeNodePenalties?.(nowMs) || new Map()
+  }
+
+  releaseSticky(bound, stickyKey, stickyKeys) {
+    if (!this.schedulerRuntime?.deleteSticky) return
+    if (bound?.vmId) {
+      void this.schedulerRuntime.deleteSticky({ node_key: formatNodeKey('claude_vm', bound.vmId) }).catch(() => {})
+      return
+    }
+    const keys = Array.isArray(stickyKeys) && stickyKeys.length ? stickyKeys : stickyKey ? [stickyKey] : []
+    for (const key of keys) {
+      void this.schedulerRuntime.deleteSticky({ scope_kind: 'session', session_id: key }).catch(() => {})
+    }
+  }
+
   releaseAccountSessions({ accountId = null, vmId = null } = {}) {
     if (!accountId && !vmId) return 0
-    return this.stickyRouter?.unbindByAccount?.({ accountId, vmId }) || 0
-  }
-
-  /**
-   * Direct path (pins, seatless probes). Sticky, family, and device are
-   * preferences, never filters. A busy home lends this one request to another
-   * free unit; the durable pin survives. `spilled`: accounts this request
-   * skipped only for capacity (kernel slot_busy). Their pin survives; the next
-   * turn returns. Ties inside one priority/load level use the balanced order.
-   */
-  pick(
-    candidates,
-    { stickyKey, eligible = candidates, spilled = null, stickyKeys = null, deviceVmId = null, familyVmId = null } = {},
-  ) {
-    this.lastStickyCleared = false
-    if (!candidates.length && !eligible?.length) return null
-    const sticky = this.reconcileSticky({
-      stickyKey,
-      stickyKeys,
-      eligible: eligible || candidates,
-      spilled,
-      familyVmId,
-    })
-    this.lastStickyCleared = sticky.cleared
-    let borrowed = false
-    if (sticky.match) {
-      const inPool = candidates.some(
-        (candidate) => candidate.vmId === sticky.match.vmId && candidate.accountId === sticky.match.accountId,
-      )
-      if (inPool && this.isReservable(sticky.match)) return { ...sticky.match, selectionReason: 'sticky' }
-      // Capacity, or a replay steering around this unit: borrow, keep the pin.
-      borrowed = true
+    if (vmId && this.schedulerRuntime?.deleteSticky) {
+      void this.schedulerRuntime.deleteSticky({ node_key: formatNodeKey('claude_vm', vmId) }).catch(() => {})
+      return 1
     }
-    if (!candidates.length) return null
-    const reasonFor = (reason) => (borrowed ? 'sticky-spill' : reason)
-    const familyVm = familyVmId ? String(familyVmId).trim() : ''
-    if (familyVm) {
-      const home = candidates.find((candidate) => candidate.vmId === familyVm && this.isReservable(candidate))
-      if (home) return { ...home, selectionReason: reasonFor('family-affinity') }
-    }
-    const deviceVm = deviceVmId ? String(deviceVmId).trim() : ''
-    if (deviceVm) {
-      const preferred = candidates.find((candidate) => candidate.vmId === deviceVm && this.isReservable(candidate))
-      if (preferred) return { ...preferred, selectionReason: reasonFor('device-affinity') }
-    }
-    const highestPriority = Math.max(...candidates.map((candidate) => candidate.priority))
-    let pool = candidates.filter((candidate) => candidate.priority === highestPriority)
-    const minLoad = Math.min(...pool.map((candidate) => candidate.loadRatio))
-    pool = pool.filter((candidate) => candidate.loadRatio === minLoad)
-    if (pool.length === 1) return { ...pool[0], selectionReason: reasonFor('priority-load') }
-    const [balanced] = rankSeatCandidates(pool, {
-      strategy: 'balanced',
-      openOf: (vmId) => this.planner.openCount(vmId),
-    })
-    return { ...balanced, selectionReason: reasonFor('balanced') }
-  }
-
-  peekRank(candidates = []) {
-    if (!candidates.length) return null
-    const highestPriority = Math.max(...candidates.map((candidate) => candidate.priority))
-    let pool = candidates.filter((candidate) => candidate.priority === highestPriority)
-    const minLoad = Math.min(...pool.map((candidate) => candidate.loadRatio))
-    pool = pool.filter((candidate) => candidate.loadRatio === minLoad)
-    pool.sort((left, right) => left.lastUsedAt - right.lastUsedAt || left.accountId.localeCompare(right.accountId))
-    return { ...pool[0], selectionReason: pool.length === 1 ? 'priority-load' : 'peek' }
-  }
-
-  /** Read-only current account. Never bind, unbind, or reserve. */
-  async peekAccount({ model, stickyKey = null, signal, ownerScope = PLATFORM_SCOPE, keyScope = null } = {}) {
-    const candidates = await this.eligibleCandidates({ model, signal, ownerScope, keyScope })
-    if (!candidates.length) {
-      const empty = emptyPoolFailure(model, candidates)
-      return { ok: false, code: empty.reason, retry_after_ms: empty.retry_after_ms }
-    }
-    const bound = stickyKey ? this.stickyRouter?.resolve?.(stickyKey) : null
-    if (bound) {
-      const match = candidates.find(
-        (candidate) => candidate.vmId === bound.vmId && candidate.accountId === bound.accountId,
-      )
-      if (match) return { ok: true, ...match, selectionReason: 'sticky' }
-    }
-    const idle = candidates.filter((candidate) => !candidate.busy)
-    const selected = this.peekRank(idle.length ? idle : candidates)
-    if (!selected) return { ok: false, code: 'no_eligible_accounts' }
-    return { ok: true, ...selected }
-  }
-
-  familyInflight(accountId, family) {
-    return this.inflightFamily.get(accountId)?.get(family) || 0
-  }
-
-  bumpFamily(accountId, family, delta) {
-    if (!family) return
-    let byFamily = this.inflightFamily.get(accountId)
-    if (!byFamily) {
-      byFamily = new Map()
-      this.inflightFamily.set(accountId, byFamily)
-    }
-    const next = Math.max(0, (byFamily.get(family) || 0) + delta)
-    if (next === 0) byFamily.delete(family)
-    else byFamily.set(family, next)
-    if (byFamily.size === 0) this.inflightFamily.delete(accountId)
+    return 0
   }
 
   effectiveMaxConcurrency(vm, account, fallback = 2) {
@@ -1692,173 +1488,137 @@ export class PoolScheduler extends EventEmitter {
   }
 
   reloadConfig(config = {}) {
+    const previous = this.config
     this.config = normalizePoolConfig(config)
-    this.planner.configure({
-      graceMs: this.config.seat_grace_ms,
-      reservePct: this.config.seat_budget_reserve_pct,
-      strategy: this.config.strategy,
-    })
-    // A larger queue_max or a new strategy can admit waiters right away.
-    this.planner.pumpAll()
-  }
-
-  /**
-   * One atomic claim: concurrency, Fable cap, quota/RPM, then circuit. Any
-   * refusal hands back exactly what this call took, in reverse order.
-   * release() is idempotent and hands freed concurrency to the VM's queue.
-   * Seats are layered on top by claimSeat().
-   */
-  admissionSnapshot(candidate, { pinned = false } = {}) {
-    if (candidate.signal?.aborted) throw makeAbortError()
-    const vm = getVm(this.projectRoot, candidate.vmId)
-    if (
-      !vm ||
-      accountIdOf(vm, this.projectRoot) !== candidate.accountId ||
-      !vmMatchesOwnerScope(vm, candidate.ownerScope || PLATFORM_SCOPE) ||
-      !keyAllowsVm(candidate.keyScope, vm)
-    )
-      return null
-    const gate = evaluateSlotGate(vm)
-    if (!gate.ok && gate.reason !== 'no_credential' && !(pinned && gate.reason === 'vm_unschedulable')) return null
-    if (!slotHasBoundProxy(vm) || kernelFaults.has(vm.id) || !vmNodeReady(vm)) return null
-    const proxySync = evaluateProxySync({
-      vm,
-      workerProxyEndpoint: readWorkerProxyEndpoint(this.projectRoot, vm.id),
-      egressMode: readWorkerEgressMode(this.projectRoot, vm.id),
-    })
-    if (!proxySync.ok) return null
-    const now = Date.now()
-    const snapshot = this.runtimeRepo?.schedulingSnapshot([candidate.accountId]).get(candidate.accountId)
-    let state = snapshot?.state || null
-    const account = snapshot?.account
-    const cached = this.healthCache.get(vm.id)
-    if (
-      typeof this.workerHealth === 'function' &&
-      (!cached ||
-        cached.accountId !== candidate.accountId ||
-        now - cached.at >= this.config.worker_health_ttl_ms ||
-        Number(state?.credential_generation || 0) > cached.generation)
-    )
-      return null
-    const health = cached?.value || candidate.workerStatus
-    if (!evaluateCredentialEligibility({ vm, workerStatus: health, now }).ok) return null
-    if (!rustKernelBusy(health) && rustKernelProcessUp(health) && !rustKernelReachable(health)) return null
-    state = viewRuntimeWithoutLeftoverRevoke(state, vm)
-    const noRefreshPin = pinned && state?.cooldown_reason === 'oauth_no_refresh'
-    if (!noRefreshPin && isCredentialRuntimeBlocked(state, now, vm)) return null
-    if (!pinned) {
-      if (hardBlockOf(state, now)) return null
-      if (account && account.status !== 'active') return null
-      if (account) {
-        const availability = evaluateAccount({
-          vm,
-          account,
-          hasToken: !!(vm.claude?.has_access || vm.has_token),
-          hasRefresh: hasRefreshPresence(vm.claude) || !!vm.has_refresh,
-          schedulable: vm.schedulable !== false,
-          scheduleDisabledReason: vm.schedule_disabled_reason,
-          lastProbe: account.last_probe || account.unified?.last_probe,
-          probeSource: account.unified?.source,
-          refreshError: vm.claude?.refresh_error,
-          expiresAt: vm.claude?.expires_at || vm.expires_at,
-          refreshedAt: vm.claude?.refreshed_at,
-          workerCredential: health?.credential,
-          quota: account.unified ? listQuotaFromHeaders(account.unified, { now }) : {},
-          policy: this.accountQuota?.policyFor?.(account, { tier: vmTierOf(vm) }),
-          cooldownUntil: state?.cooldown_until,
-          cooldownReason: state?.cooldown_reason,
-          now,
-        })
-        if (!availability.accept && availability.key !== 'cool') return null
-      }
-      if (!slotAllowsModel({ vm, account, model: candidate.model }).ok) return null
-      if (!evaluateActiveHours(activeHoursOf(vm), now, vm.timezone).active) return null
-      if (cooldownActive(state?.cooldown_until, now)) return null
-      if (isFableModel(candidate.model) && this.accountQuota?.fableWindowLimited?.(candidate.accountId, now, account))
-        return null
-      if (
-        this.accountQuota?.weeklySplitOf &&
-        splitBlocksModel(this.accountQuota.weeklySplitOf(candidate.accountId, account), candidate.model)
-      )
-        return null
+    this.notifyCapacity()
+    if (this.schedulerRuntime?.syncConfigNow) {
+      void this.schedulerRuntime.syncConfigNow('pool_reload_config').catch(() => {})
     }
-    for (const key of modelCooldownKeys(candidate.model)) {
-      if (cooldownActive(state?.model_states?.[key]?.cooldown_until, now)) return null
-    }
-    candidate.vm = vm
-    candidate.maxConcurrency = this.effectiveMaxConcurrency(vm, account, 2)
-    return { account }
-  }
-
-  reserve(candidate, { skipQuota = false, pinned = false } = {}) {
-    const snapshot = candidate.exec ? this.admissionSnapshot(candidate, { pinned }) : {}
-    if (!snapshot) return null
-    const requestInflight = this.inflight.get(candidate.accountId) || 0
-    if (!candidate.maxConcurrency || requestInflight >= candidate.maxConcurrency) return null
-    const family = isFableModel(candidate.model) ? FABLE_FAMILY_KEY : null
-    const fableCap = Number(this.config.fable_max_per_account)
     if (
-      family &&
-      Number.isFinite(fableCap) &&
-      fableCap > 0 &&
-      this.familyInflight(candidate.accountId, family) >= fableCap
+      previous.max_primary_sessions !== this.config.max_primary_sessions ||
+      previous.max_subagents_per_session !== this.config.max_subagents_per_session
     ) {
-      return null
-    }
-    const quotaReservation = this.accountQuota?.tryAcquire?.(candidate.accountId, {
-      skipGate: !!skipQuota,
-      tier: vmTierOf(candidate.vm),
-      quotaRequest: candidate.quotaRequest,
-      account: snapshot.account,
-    })
-    if (quotaReservation && !quotaReservation.ok) return null
-    // A pin is an operator diagnostic: it reaches the slot without taking the probe.
-    const circuitHold = pinned ? null : this.unitCircuit?.admit?.(candidate.accountId)
-    if (circuitHold && !circuitHold.ok) {
-      if (quotaReservation) this.accountQuota?.release?.(candidate.accountId)
-      return null
-    }
-    // Admission hooks may release an existing reservation. Use the live count
-    // rather than restoring occupancy from before those hooks ran.
-    this.inflight.set(candidate.accountId, (this.inflight.get(candidate.accountId) || 0) + 1)
-    this.bumpFamily(candidate.accountId, family, 1)
-    this.bumpVmInflight(candidate.vmId, 1)
-    let released = false
-    return {
-      reserved: true,
-      slotIndex: null,
-      release: () => {
-        if (released) return
-        released = true
-        const next = Math.max(0, (this.inflight.get(candidate.accountId) || 1) - 1)
-        if (next === 0) this.inflight.delete(candidate.accountId)
-        else this.inflight.set(candidate.accountId, next)
-        this.bumpFamily(candidate.accountId, family, -1)
-        this.bumpVmInflight(candidate.vmId, -1)
-        this.accountQuota?.release?.(candidate.accountId)
-        if (circuitHold?.probe) this.unitCircuit?.releaseProbe?.(candidate.accountId)
-        this.planner.pump(candidate.vmId)
-        this.notifyCapacity(candidate.accountId)
-      },
+      this.signalChange()
     }
   }
 
-  /** Live request count per VM for the panel seat stream; every change pushes a frame. */
+  cragSeatOverQuota(vm, health) {
+    if (!this.projectRoot) return false
+    const liveCrag = health?.runtime_variant === 'crag-v2' || (!health?.runtime_variant && health?.dataplane === 'crag')
+    const target = liveCrag ? { ...vm, dataplane: 'crag' } : vm
+    return checkCragLicense(this.projectRoot, target, this.getRouting()).code === 'license_crag_host_over_quota'
+  }
+
+  bumpInflight(accountId, vmId, delta) {
+    if (accountId) {
+      const nextAcc = Math.max(0, (this.inflight.get(accountId) || 0) + delta)
+      if (nextAcc === 0) this.inflight.delete(accountId)
+      else this.inflight.set(accountId, nextAcc)
+    }
+    this.bumpVmInflight(vmId, delta)
+  }
+
   bumpVmInflight(vmId, delta) {
     if (!vmId) return
     const id = String(vmId)
     const next = Math.max(0, (this.vmInflight.get(id) || 0) + delta)
     if (next === 0) this.vmInflight.delete(id)
     else this.vmInflight.set(id, next)
-    this.emit('change')
+    this.signalChange()
+  }
+
+  liveVmInflightMap(liveSnap = null, { includeExternal = false } = {}) {
+    const out = new Map()
+    for (const [vmId, count] of this.vmInflight) {
+      const n = Number(count) || 0
+      if (n > 0) out.set(String(vmId), n)
+    }
+    const snap = liveSnap ?? this.schedulerRuntime?.peekLiveSnapshot?.() ?? null
+    if (snap && Array.isArray(snap.nodes)) {
+      for (const node of snap.nodes) {
+        if (!node || (node.node_type !== 'claude_vm' && node.node_type !== 'codex_vm')) continue
+        const vmId = String(node.node_id || '').trim()
+        if (!vmId) continue
+        const liveCount = includeExternal
+          ? Math.max(Number(node.in_flight) || 0, Number(node.effective_in_flight) || 0)
+          : Number(node.in_flight) || 0
+        if (liveCount > (out.get(vmId) || 0)) out.set(vmId, liveCount)
+      }
+    }
+    return out
+  }
+
+  totalVmInflight(vmId, liveSnap = null, { includeExternal = true } = {}) {
+    if (!vmId) return 0
+    const id = String(vmId).trim()
+    if (!id) return 0
+    let best = Number(this.vmInflight.get(id)) || 0
+    const snap = liveSnap ?? this.schedulerRuntime?.peekLiveSnapshot?.() ?? null
+    if (snap && Array.isArray(snap.nodes)) {
+      for (const node of snap.nodes) {
+        if (!node || String(node.node_id || '').trim() !== id) continue
+        if (node.node_type !== 'claude_vm' && node.node_type !== 'codex_vm') continue
+        const liveCount = includeExternal
+          ? Math.max(Number(node.in_flight) || 0, Number(node.effective_in_flight) || 0)
+          : Number(node.in_flight) || 0
+        if (liveCount > best) best = liveCount
+      }
+    }
+    return best
+  }
+
+  signalChange() {
+    if (this.changePending) return
+    this.changePending = true
+    queueMicrotask(() => {
+      this.changePending = false
+      this.emit('change')
+    })
+  }
+
+  _vmNeedsAuthCooldownClear(candidate, prevState = null) {
+    const vmId = candidate?.vmId
+    if (!vmId) return false
+    if (this._vmAuthCooldownActive.has(vmId)) return true
+    if (isAuthCooldownReason(prevState?.cooldown_reason) || isAuthCooldownReason(candidate?.state?.cooldown_reason)) {
+      return true
+    }
+    let vm = candidate?.vm || null
+    if (!vm) {
+      try {
+        const peek = getCacheRuntime()?.scheduler?.peekSchedulingSnapshot?.()
+        vm = peek?.snapshot?.byVmId?.get?.(vmId) || null
+      } catch {}
+    }
+    if (!vm && this.projectRoot) {
+      try {
+        vm = getVm(this.projectRoot, vmId)
+      } catch {
+        vm = null
+      }
+    }
+    if (!vm || typeof vm !== 'object') return false
+    const claude = vm.claude
+    const reason = claude?.temp_unschedulable_reason || vm.temp_unschedulable_reason
+    if (reason && isQuotaWindowReason(reason) && !isAuthCooldownReason(reason)) {
+      return Boolean(vm.unschedulable)
+    }
+    return Boolean(
+      claude?.temp_unschedulable_until ||
+        claude?.temp_unschedulable_reason ||
+        claude?.oauth_401_generation ||
+        vm.temp_unschedulable_until ||
+        vm.temp_unschedulable_reason ||
+        vm.unschedulable,
+    )
   }
 
   markSuccess(candidate, { workerStatus = null, countUsage = true } = {}) {
     const now = Date.now()
-    if (countUsage !== false) this.accountQuota?.noteBandSettled?.(candidate.accountId)
-    const prev = this.runtimeRepo?.get?.(candidate.accountId)
+    if (countUsage !== false) this.accountQuota?.noteBandSettled?.(candidate.accountId, candidate.quotaToken)
+    const prev = this._getRuntimeStateCached(candidate.accountId)
     if (countUsage !== false) this.lastUsed.set(candidate.accountId, now)
-    this.runtimeRepo?.upsert?.({
+    const payload = {
       account_id: candidate.accountId,
       vm_id: candidate.vmId,
       status: 'ready',
@@ -1869,22 +1629,79 @@ export class PoolScheduler extends EventEmitter {
       last_used_at: countUsage === false ? prev?.last_used_at || this.lastUsed.get(candidate.accountId) || null : now,
       worker_heartbeat_at: workerStatus ? now : candidate.state?.worker_heartbeat_at,
       worker_status: workerStatus || candidate.state?.worker_status || null,
-    })
-    if (this.projectRoot && candidate.vmId) {
+    }
+    const pgPool = this._resolvePgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      this._pgRuntimeStateCache.set(candidate.accountId, { ...(prev || {}), ...payload })
+      void this._markSuccessPgAsync(pgPool, payload).catch(() => {})
+    } else {
+      this.runtimeRepo?.upsert?.(payload)
+    }
+    if (this.projectRoot && candidate.vmId && this._vmNeedsAuthCooldownClear(candidate, prev)) {
       try {
         clearVmAuthCooldown(vmJsonPath(this.projectRoot, candidate.vmId))
+        this._vmAuthCooldownActive.delete(candidate.vmId)
+        if (candidate.vm?.claude) {
+          const r = candidate.vm.claude.temp_unschedulable_reason || candidate.vm.temp_unschedulable_reason
+          if (!r || !isQuotaWindowReason(r)) {
+            delete candidate.vm.claude.temp_unschedulable_until
+            delete candidate.vm.claude.temp_unschedulable_reason
+            delete candidate.vm.claude.oauth_401_generation
+          }
+        }
       } catch {}
     }
   }
 
   markCooldown(candidate, { until, reason, model = null, status = 'cooldown' } = {}) {
-    this.runtimeRepo?.markCooldown?.(candidate.accountId, {
-      vmId: candidate.vmId,
-      until,
-      reason,
-      model: model ? normalizeModel(model) : null,
-      status,
-    })
+    if (candidate?.accountId) this._lastWrittenHeartbeats.delete(candidate.accountId)
+    // Rust owns transient cooldowns (429/529/overload/transport) via switchNode/releaseLease.
+    // Avoid dual-writing shadow cooldown rows into accounts/account_runtime/vm.json when Rust
+    // runtime is active; keep persisting hard credential deaths (`disabled`) and auth cooldowns.
+    if (this.schedulerRuntime != null && status === 'cooldown' && !isAuthCooldownReason(reason)) {
+      this.healthCache.delete(candidate?.vmId)
+      return
+    }
+    const normModel = model ? normalizeModel(model) : null
+    const pgPool = this._resolvePgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      const prev = this._pgRuntimeStateCache.get(candidate.accountId) || {
+        account_id: candidate.accountId,
+        vm_id: candidate.vmId,
+        model_states: {},
+      }
+      if (normModel) {
+        this._pgRuntimeStateCache.set(candidate.accountId, {
+          ...prev,
+          model_states: {
+            ...(prev.model_states || {}),
+            [normModel]: { status, cooldown_until: Number(until) || null, reason: reason || null },
+          },
+        })
+      } else {
+        this._pgRuntimeStateCache.set(candidate.accountId, {
+          ...prev,
+          status,
+          cooldown_until: Number(until) || null,
+          cooldown_reason: reason || null,
+        })
+      }
+      void this._markCooldownPgAsync(pgPool, candidate.accountId, {
+        vmId: candidate.vmId,
+        until,
+        reason,
+        model: normModel,
+        status,
+      }).catch(() => {})
+    } else {
+      this.runtimeRepo?.markCooldown?.(candidate.accountId, {
+        vmId: candidate.vmId,
+        until,
+        reason,
+        model: normModel,
+        status,
+      })
+    }
     if (isAuthCooldownReason(reason) && this.projectRoot && candidate.vmId) {
       try {
         markVmAuthCooldown(vmJsonPath(this.projectRoot, candidate.vmId), {
@@ -1897,6 +1714,7 @@ export class PoolScheduler extends EventEmitter {
             candidate.vm?.claude?.expires_at ??
             null,
         })
+        this._vmAuthCooldownActive.add(candidate.vmId)
       } catch {}
     } else if (!model && isAccountRestrictionReason(reason) && this.projectRoot && candidate.vmId) {
       try {
@@ -1904,188 +1722,83 @@ export class PoolScheduler extends EventEmitter {
       } catch {}
     }
     this.healthCache.delete(candidate.vmId)
-    this.scheduleCooldownWake(candidate.accountId, until)
   }
 
-  scheduleCooldownWake(accountId, until) {
-    const prev = this.cooldownTimers.get(accountId)
-    if (prev) clearTimeout(prev)
-    const delay = Math.max(1, Number(until) - Date.now())
-    if (!Number.isFinite(delay) || delay > 24 * 60 * 60 * 1000) return
-    const timer = setTimeout(() => {
-      this.cooldownTimers.delete(accountId)
-      this.notifyCapacity()
-    }, delay)
-    timer.unref?.()
-    this.cooldownTimers.set(accountId, timer)
-  }
-
-  waiterCount(accountId) {
-    if (!accountId) return 0
-    return this.waiters.get(accountId)?.size || 0
-  }
-
-  totalWaiters() {
-    let total = 0
-    for (const bucket of this.waiters.values()) total += bucket.size
-    return total
-  }
-
-  waiterSnapshot() {
-    const perAccount = {}
-    for (const [accountId, bucket] of this.waiters) {
-      perAccount[accountId] = bucket.size
-    }
-    return { ...perAccount, total: this.totalWaiters() }
-  }
-
-  isReservable(candidate) {
-    if (!candidate) return false
-    const inflight = candidate.inflight || 0
-    const conc = Number(candidate.maxConcurrency) || 0
-    if (conc > 0 && inflight >= conc) return false
-    if (!candidate.busy) return true
-    return candidate.waitReason === 'slot_busy'
-  }
-
-  makeWaitPlan(candidate, { sticky = false, requestDeadline = null } = {}) {
-    const now = Date.now()
-    const base = sticky ? this.config.sticky_wait_timeout_ms : this.config.fallback_wait_timeout_ms
-    const failoverLeft = Number.isFinite(requestDeadline) ? requestDeadline - now : Infinity
-    const timeoutMs = Math.max(0, Math.min(base, failoverLeft))
-    return {
-      accountId: candidate?.accountId || null,
-      vmId: candidate?.vmId || null,
-      reason: candidate?.waitReason || null,
-      timeoutMs,
-      sticky: !!sticky,
-      deadline: now + timeoutMs,
-      availableAt: candidate?.availableAt || null,
-    }
-  }
-
-  remainingSlotWaitMs({ startedAt, loopDeadline, sticky = false } = {}) {
-    const now = Date.now()
-    const base = sticky ? this.config.sticky_wait_timeout_ms : this.config.fallback_wait_timeout_ms
-    const failoverLeft = Number.isFinite(loopDeadline) ? loopDeadline - now : Infinity
-    const planLeft = base - (now - Number(startedAt || now))
-    return Math.max(0, Math.min(base, failoverLeft, planLeft))
-  }
-
-  resolveWaitPlan({ candidates = [], stickyKey = null, stickyCleared = false, requestDeadline = null } = {}) {
-    const bound = !stickyCleared && stickyKey ? this.stickyRouter?.resolve?.(stickyKey) : null
-    if (bound) {
-      const match = candidates.find(
-        (candidate) => candidate.vmId === bound.vmId && candidate.accountId === bound.accountId,
-      )
-      if (
-        match &&
-        match.busy &&
-        stickyShouldWait(match.waitReason, match.cooldownReason) &&
-        !this.isReservable(match)
-      ) {
-        return this.makeWaitPlan(match, { sticky: true, requestDeadline })
+  /** Roll back speculative local cooldown state (e.g. on Rust PoisonAbort). */
+  rollbackCooldown(candidate, { model = null, reason = null } = {}) {
+    if (!candidate?.accountId && !candidate?.vmId) return false
+    const accountId = candidate.accountId || candidate.vmId
+    const normModel = model ? normalizeModel(model) : null
+    this._lastWrittenHeartbeats.delete(accountId)
+    const pgPool = this._resolvePgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      const prev = this._pgRuntimeStateCache.get(accountId)
+      if (prev) {
+        if (normModel) {
+          const models = { ...(prev.model_states || {}) }
+          if (models[normModel] && (!reason || !models[normModel].reason || models[normModel].reason === reason)) {
+            delete models[normModel]
+            this._pgRuntimeStateCache.set(accountId, { ...prev, model_states: models })
+          }
+        } else {
+          const isGrantRevoke =
+            /oauth_revoked|oauth_invalid_grant|invalid_grant|token has been revoked|token_revoked|invalidated oauth token|oauth_no_refresh/i.test(
+              String(prev.cooldown_reason || ''),
+            )
+          if (!isGrantRevoke && (!reason || !prev.cooldown_reason || prev.cooldown_reason === reason)) {
+            this._pgRuntimeStateCache.set(accountId, {
+              ...prev,
+              status: prev.status === 'cooldown' ? 'ready' : prev.status,
+              cooldown_until: null,
+              cooldown_reason: null,
+            })
+          }
+        }
       }
-    }
-    const waitable = candidates.filter((candidate) => candidate.busy && !this.isReservable(candidate))
-    const peek = this.peekRank(waitable)
-    return peek ? this.makeWaitPlan(peek, { sticky: false, requestDeadline }) : null
-  }
-
-  /** Direct-path wait (cooldown / RPM / concurrency); it counts against the pool-wide `queue_max`. */
-  waitForCapacity({ signal, deadline, stickyKey, accountId = null, vmId = null, sticky = false } = {}) {
-    const bucketId = String(accountId || stickyKey || '_pool')
-    if (this.queuedTotal() >= this.config.queue_max) throw this.queueFullError(vmId ? [vmId] : null)
-    const id = Symbol('pool-waiter')
-    let bucket = this.waiters.get(bucketId)
-    if (!bucket) {
-      bucket = new Map()
-      this.waiters.set(bucketId, bucket)
-    }
-    return new Promise((resolve, reject) => {
-      const remaining = Math.max(1, deadline - Date.now())
-      const finish = (woken) => resolve({ woken: !!woken })
-      const timer = setTimeout(() => {
-        cleanup()
-        finish(false)
-      }, remaining)
-      const onAbort = () => {
-        cleanup()
-        reject(makeAbortError())
-      }
-      let left = false
-      const cleanup = () => {
-        clearTimeout(timer)
-        signal?.removeEventListener?.('abort', onAbort)
-        const live = this.waiters.get(bucketId)
-        live?.delete(id)
-        if (live && live.size === 0) this.waiters.delete(bucketId)
-        // notifyCapacity() detaches entries before waking them; count the exit once.
-        if (left) return
-        left = true
-        this.emit('change')
-      }
-      bucket.set(id, {
-        sticky: !!sticky,
-        vmId: vmId ? String(vmId) : null,
-        wake: () => {
-          cleanup()
-          const jitter = stickyKey ? Math.floor(Math.random() * 20) : 0
-          if (jitter) setTimeout(() => finish(true), jitter)
-          else finish(true)
-        },
+      void this._rollbackCooldownPgAsync(pgPool, accountId, {
+        vmId: candidate.vmId,
+        model: normModel,
+        reason,
+      }).catch(() => {})
+    } else {
+      this.runtimeRepo?.rollbackCooldown?.(accountId, {
+        vmId: candidate.vmId,
+        model: normModel,
+        reason,
       })
-      this.emit('change')
-      if (signal?.aborted) onAbort()
-      else signal?.addEventListener?.('abort', onAbort, { once: true })
-    })
-  }
-
-  /** Cooldown lifted, credential back, or a direct release: wake direct waiters and re-pump seat queues. */
-  notifyCapacity(accountId = null) {
-    const wakeEntry = (entry) => {
+    }
+    if (this.projectRoot && candidate.vmId) {
       try {
-        const wake = typeof entry === 'function' ? entry : entry?.wake
-        wake?.()
+        const file = vmJsonPath(this.projectRoot, candidate.vmId)
+        if (isAuthCooldownReason(reason)) {
+          clearVmAuthCooldown(file)
+          this._vmAuthCooldownActive.delete(candidate.vmId)
+        } else if (!normModel) {
+          clearRecoverableVmCooldown(file)
+        }
       } catch {}
     }
-    if (accountId) {
-      const bucket = this.waiters.get(accountId)
-      if (bucket) {
-        this.waiters.delete(accountId)
-        for (const entry of bucket.values()) wakeEntry(entry)
-      }
-      for (const [id, other] of [...this.waiters]) {
-        if (id === accountId) continue
-        for (const [token, entry] of [...other]) {
-          if (entry?.sticky) continue
-          other.delete(token)
-          wakeEntry(entry)
-        }
-        if (other.size === 0) this.waiters.delete(id)
-      }
-      return
-    }
-    const buckets = [...this.waiters.values()]
-    this.waiters.clear()
-    for (const bucket of buckets) {
-      for (const entry of bucket.values()) wakeEntry(entry)
-    }
-    this.planner.pumpAll()
+    this.healthCache.delete(candidate.vmId)
+    return true
   }
 
-  /**
-   * Extra 5h/7d reject → restriction (temp_unschedulable_* + runtime cooldown).
-   * Never flips the operator switch. Leftover quota-off that is not
-   * schedule_manual is restored to on + restriction.
-   */
+  notifyCapacity() {
+    if (this.schedulerRuntime?.pushTelemetryNow) {
+      void this.schedulerRuntime.pushTelemetryNow().catch(() => {})
+    }
+    this.signalChange()
+  }
+
   syncQuotaSchedule(vm, account = null, state = undefined) {
     if (!this.projectRoot || !vm?.id) return { action: 'keep', reason: null }
     const accountId = account?.account_id || vm.claude?.account_uuid || vm.id
-    account = account || this.accountQuota?.repo?.get?.(accountId) || null
+    account =
+      account || this.accountQuota?.getAccountCached?.(accountId) || this.accountQuota?.repo?.get?.(accountId) || null
     if (!account) return { action: 'keep', reason: null }
+    const effectiveState = state === undefined ? this._getRuntimeStateCached(accountId) : state
     const now = Date.now()
     const lastUsedAt = this.lastUsed.get(accountId) || account.last_used_at || 0
+    const runtimeWorkerStatus = effectiveState?.worker_status || account.worker_status || null
     const ev = evaluateAccount({
       vm: {
         ...vm,
@@ -2104,11 +1817,11 @@ export class PoolScheduler extends EventEmitter {
       scheduleDisabledReason: null,
       lastProbe: account.last_probe || account.unified?.last_probe || null,
       probeSource: account.unified?.source || account.last_probe?.source || null,
-      workerLastError: account.worker_status?.last_error || vm.claude?.refresh_error,
+      workerLastError: runtimeWorkerStatus?.last_error || vm.claude?.refresh_error,
       refreshError: vm.claude?.refresh_error,
       expiresAt: vm.claude?.expires_at || vm.expires_at || null,
       refreshedAt: vm.claude?.refreshed_at || vm.refreshed_at || null,
-      workerCredential: account.worker_status?.credential || null,
+      workerCredential: effectiveState?.worker_status?.credential || account.worker_status?.credential || null,
       quota: account.unified
         ? {
             ...listQuotaFromHeaders(account.unified, { now }),
@@ -2134,7 +1847,7 @@ export class PoolScheduler extends EventEmitter {
       return { action: 'restrict', reason: ev.reason, until }
     }
     if (ev.accept) {
-      this.clearQuotaRestriction(vm, accountId, file, state)
+      this.clearQuotaRestriction(vm, accountId, file, effectiveState)
       if (leftover) {
         migrateVmSchedule(this.projectRoot, vm.id)
         vm.schedulable = true
@@ -2153,94 +1866,329 @@ export class PoolScheduler extends EventEmitter {
   }
 
   applyQuotaRestriction(vm, accountId, { until, reason, file }) {
-    this.runtimeRepo?.markCooldown?.(accountId, {
-      vmId: vm.id,
-      until,
-      reason,
-      status: 'cooldown',
-    })
+    // When Rust scheduler is active, soft quota restrictions are evaluated natively in Rust from
+    // raw `quota_util_5h_pct` / `quota_util_7d_pct` telemetry. Never write shadow cooldowns or
+    // encode soft quota restrictions as `schedulable=false`.
+    if (this.schedulerRuntime != null) {
+      const hasLegacyQuotaPark =
+        isQuotaWindowReason(vm?.temp_unschedulable_reason) || isQuotaWindowReason(vm?.claude?.temp_unschedulable_reason)
+      if (hasLegacyQuotaPark && file) {
+        const cleaned = clearVmQuotaRestriction(file)
+        if (cleaned) {
+          vm.claude = cleaned.claude || vm.claude
+          delete vm.temp_unschedulable_until
+          delete vm.temp_unschedulable_reason
+        }
+      }
+      if (typeof this.schedulerRuntime.pushTelemetryNow === 'function') {
+        void this.schedulerRuntime.pushTelemetryNow().catch(() => {})
+      }
+      return
+    }
+    const pgPool = this._resolvePgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      const prev = this._pgRuntimeStateCache.get(accountId) || { account_id: accountId, vm_id: vm.id }
+      this._pgRuntimeStateCache.set(accountId, {
+        ...prev,
+        vm_id: vm.id,
+        status: 'cooldown',
+        cooldown_until: Number(until) || null,
+        cooldown_reason: reason || null,
+      })
+      void this._markCooldownPgAsync(pgPool, accountId, {
+        vmId: vm.id,
+        until,
+        reason,
+        status: 'cooldown',
+      }).catch(() => {})
+    } else {
+      this.runtimeRepo?.markCooldown?.(accountId, {
+        vmId: vm.id,
+        until,
+        reason,
+        status: 'cooldown',
+      })
+    }
     const next = markVmRestriction(file, { until, reason })
     if (next) {
       vm.claude = next.claude || vm.claude
       vm.temp_unschedulable_until = next.temp_unschedulable_until
       vm.temp_unschedulable_reason = next.temp_unschedulable_reason
     }
-    this.scheduleCooldownWake(accountId, until)
   }
 
   clearQuotaRestriction(vm, accountId, file, state = undefined) {
-    if (state === undefined) state = this.runtimeRepo?.get?.(accountId)
-    // A live 429 block lifts only on its reset or an `allowed` header, never
-    // from a passive Extra re-read (sub2api ClearRateLimit via UpdateSessionWindow).
+    if (state === undefined) state = this._getRuntimeStateCached(accountId)
     if (hardBlockOf(state)) return false
     const reason = state?.cooldown_reason || vm.claude?.temp_unschedulable_reason || vm.temp_unschedulable_reason
     if (reason && !isAccountRestrictionReason(reason) && !isQuotaWindowReason(reason)) return false
     if (isAuthCooldownReason(reason)) return false
     if (state && isAccountRestrictionReason(state.cooldown_reason)) {
-      this.runtimeRepo?.upsert?.({
-        account_id: accountId,
-        vm_id: vm.id,
-        cooldown_until: null,
-        cooldown_reason: null,
-        status: 'ready',
-      })
+      const pgPool = this._resolvePgPool()
+      if (pgPool && typeof pgPool.query === 'function') {
+        const nextState = { ...state, cooldown_until: null, cooldown_reason: null, status: 'ready' }
+        this._pgRuntimeStateCache.set(accountId, nextState)
+        void this._markSuccessPgAsync(pgPool, {
+          account_id: accountId,
+          vm_id: vm.id,
+          last_used_at: state.last_used_at || null,
+          worker_heartbeat_at: state.worker_heartbeat_at || null,
+          worker_status: state.worker_status || null,
+        }).catch(() => {})
+      } else {
+        this.runtimeRepo?.upsert?.({
+          account_id: accountId,
+          vm_id: vm.id,
+          cooldown_until: null,
+          cooldown_reason: null,
+          status: 'ready',
+        })
+      }
     }
-    const next = clearVmQuotaRestriction(file)
+    const hasVmQuotaField = Boolean(
+      vm.claude?.temp_unschedulable_reason ||
+        vm.temp_unschedulable_reason ||
+        vm.claude?.temp_unschedulable_until ||
+        vm.temp_unschedulable_until,
+    )
+    const next = hasVmQuotaField ? clearVmQuotaRestriction(file) : null
     if (next) {
       vm.claude = next.claude || vm.claude
       delete vm.temp_unschedulable_until
       delete vm.temp_unschedulable_reason
     }
+    if (typeof this.schedulerRuntime?.pushTelemetryNow === 'function') {
+      void this.schedulerRuntime.pushTelemetryNow().catch(() => {})
+    }
     return true
   }
 
-  snapshot() {
-    const family = {}
-    for (const [accountId, byFamily] of this.inflightFamily) {
-      family[accountId] = Object.fromEntries(byFamily)
-    }
-    const seat = this.seatSnapshot()
+  snapshot(liveSnap = null) {
+    const resolvedLive = liveSnap ?? this.schedulerRuntime?.peekLiveSnapshot?.() ?? null
+    const seat = this.seatSnapshot(resolvedLive)
     return {
+      engine: 'rust',
       strategy: this.config.strategy,
       fable_max_per_account: this.config.fable_max_per_account,
       inflight: Object.fromEntries(this.inflight),
-      inflight_family: family,
-      waiters: this.waiterSnapshot(),
+      inflight_family: {},
+      waiters: {},
       health_cache: Object.fromEntries([...this.healthCache].map(([id, entry]) => [id, entry.value])),
       seats: seat.seats,
-      pool_queue: { global_queue_depth: seat.global_queue_depth, queue_max: seat.queue_max },
+      codex_seats: seat.codex_seats,
+      main_pools: seat.main_pools ?? null,
+      pool_queue: {
+        global_queue_depth: seat.global_queue_depth,
+        queue_max: seat.queue_max,
+        ...(seat.claude_queue_depth != null ? { claude_queue_depth: seat.claude_queue_depth } : {}),
+      },
     }
   }
 
-  /**
-   * Seats, queues and live requests per VM for panel rows and the seat stream.
-   * `seats_used` is sessions holding a slot (in flight or held until sticky
-   * TTL). `sessions` lists those occupants. `queue_depth` counts every request
-   * waiting on that VM (seat, concurrency, cooldown/RPM); `conc_waiting` is
-   * the concurrency share of it; `inflight` is requests holding a reservation
-   * on it right now (seatless and pinned too).
-   */
-  seatSnapshot() {
-    const { seats, global_queue_depth } = this.planner.snapshot()
-    const row = (vmId) =>
-      (seats[vmId] ||= {
-        seats_used: 0,
-        seats_max: this.planner.caps.get(vmId) || 0,
-        seats_grace: 0,
-        queue_depth: 0,
-        conc_waiting: 0,
-        sessions: [],
-      })
-    for (const bucket of this.waiters.values()) {
-      for (const entry of bucket.values()) {
-        if (entry?.vmId) row(entry.vmId).queue_depth += 1
+  seatSnapshot(liveSnap = null) {
+    const seats = {}
+    const codexSeats = {}
+    const snap = liveSnap ?? this.schedulerRuntime?.peekLiveSnapshot?.() ?? null
+    if (snap && typeof snap === 'object' && Array.isArray(snap.nodes)) {
+      const rankByNodeKey = new Map()
+      const pools = Array.isArray(snap.pools) ? snap.pools : []
+      const virtualPoolIds = new Set(Object.values(VIRTUAL_POOL_IDS))
+      const enabledNodeKeys = new Set(
+        snap.nodes
+          .filter((n) => n && n.schedulable !== false && !n.permanent_unschedulable)
+          .map((n) => String(n.node_key || '')),
+      )
+      const shouldReplaceRank = (curr, next) => {
+        if (!curr) return true
+        // Prefer active named pools over fallback virtual pools (__virtual_*).
+        if (next.isNamed !== curr.isNamed) return next.isNamed
+        if (next.isNamed) {
+          // If a member row was disabled in one named pool while enabled in another, prefer the active membership.
+          if (next.memberDisabledOnly !== curr.memberDisabledOnly) return !next.memberDisabledOnly
+          // Across multiple active named pools, surface the deepest queue so overload/queuing is never hidden.
+          if (next.pool_queue_depth !== curr.pool_queue_depth) return next.pool_queue_depth > curr.pool_queue_depth
+          const nextEligible = next.schedule_rank != null
+          const currEligible = curr.schedule_rank != null
+          if (nextEligible !== currEligible) return nextEligible
+          if (nextEligible && currEligible && next.schedule_rank !== curr.schedule_rank) {
+            return next.schedule_rank < curr.schedule_rank
+          }
+          return false
+        }
+        // Among virtual pools, specific family virtual pools beat catch-all __virtual_all__.
+        if (next.isCatchAllVirtual !== curr.isCatchAllVirtual) return !next.isCatchAllVirtual
+        return false
+      }
+      for (const pool of pools) {
+        const poolId = String(pool?.pool_id || '')
+        if (!poolId) continue
+        const isNamed = !virtualPoolIds.has(poolId)
+        if (isNamed && (pool?.enabled === false || this.schedulerRuntime?.isPoolEnabled?.(poolId) === false)) {
+          continue
+        }
+        const isCatchAllVirtual = poolId === VIRTUAL_POOL_IDS.all
+        const poolQueueDepth = Number(pool?.queue_depth) || 0
+        for (const entry of Array.isArray(pool?.ranked_nodes) ? pool.ranked_nodes : []) {
+          const key = String(entry?.node_key || '')
+          if (!key) continue
+          const rank = typeof entry.rank === 'number' && Number.isFinite(entry.rank) ? entry.rank : null
+          const memberDisabledOnly = isNamed && entry.exclude_reason === 'disabled' && enabledNodeKeys.has(key)
+          const candidate = {
+            isNamed,
+            isCatchAllVirtual,
+            memberDisabledOnly,
+            schedule_rank: rank,
+            schedule_rank_reason: entry.exclude_reason || (rank != null ? 'eligible' : null),
+            pool_queue_depth: memberDisabledOnly ? 0 : poolQueueDepth,
+          }
+          if (shouldReplaceRank(rankByNodeKey.get(key), candidate)) {
+            rankByNodeKey.set(key, candidate)
+          }
+        }
+      }
+      for (const node of snap.nodes) {
+        if (!node) continue
+        if (node.node_type === 'codex_vm') {
+          const vmId = String(node.node_id || '').trim()
+          if (!vmId) continue
+          const nodeKey = String(node.node_key || formatNodeKey('codex_vm', vmId))
+          const rankInfo = rankByNodeKey.get(nodeKey) || null
+          const liveMaxSessions =
+            Number(node.max_sessions) || Number(node.effective_max_concurrency) || Number(node.max_concurrency) || 0
+          const sessions = Array.isArray(node.sessions)
+            ? node.sessions.map((s, idx) => {
+                const inflight = Number(s?.inflight) || 0
+                const heldUntil = Number(s?.held_until_ms) > 0 ? Number(s.held_until_ms) : null
+                return {
+                  index: idx + 1,
+                  session_id: String(s?.session_id || ''),
+                  state: inflight > 0 ? 'active' : heldUntil != null ? 'held' : 'occupied',
+                  inflight,
+                  is_primary: Boolean(s?.is_primary),
+                  held_until: heldUntil,
+                }
+              })
+            : []
+          const inFlight = Number(node.in_flight) || 0
+          const seatsUsed = Number(node.active_sessions ?? sessions.length ?? inFlight) || 0
+          codexSeats[vmId] = {
+            seats_used: seatsUsed,
+            seats_max: liveMaxSessions,
+            queue_depth: rankInfo?.pool_queue_depth ?? 0,
+            inflight: inFlight,
+            sessions,
+            schedule_rank: rankInfo?.schedule_rank ?? null,
+            schedule_rank_reason: rankInfo?.schedule_rank_reason ?? null,
+            main_pool: node.main_pool || 'openai',
+            ...(node.availability_state ? { availability_state: node.availability_state } : {}),
+            ...(typeof node.restricted === 'boolean' ? { restricted: node.restricted } : {}),
+            ...(Array.isArray(node.restrict_reasons) ? { restrict_reasons: node.restrict_reasons } : {}),
+            ...(Array.isArray(node.unavailable_reasons) ? { unavailable_reasons: node.unavailable_reasons } : {}),
+            ...(Number(node.restriction_until_ms) > 0
+              ? { restriction_until_ms: Number(node.restriction_until_ms) }
+              : {}),
+            ...(Number(node.effective_sub_weight) > 0
+              ? { effective_sub_weight: Number(node.effective_sub_weight) }
+              : {}),
+          }
+          continue
+        }
+        if (node.node_type !== 'claude_vm') continue
+        const vmId = String(node.node_id || '').trim()
+        if (!vmId) continue
+        const nodeKey = String(node.node_key || formatNodeKey('claude_vm', vmId))
+        const rankInfo = rankByNodeKey.get(nodeKey) || null
+        let limits = null
+        try {
+          const vm = this.projectRoot ? getVm(this.projectRoot, vmId) : null
+          limits = vm ? familyLimitsOf(vm, this.config, this.seatCapForVm(vm)) : null
+        } catch {}
+        const liveMaxSessions =
+          Number(node.max_sessions) || Number(node.effective_max_concurrency) || Number(node.max_concurrency) || 0
+        const sessions = Array.isArray(node.sessions)
+          ? node.sessions.map((s, idx) => {
+              const inflight = Number(s?.inflight) || 0
+              const heldUntil = Number(s?.held_until_ms) > 0 ? Number(s.held_until_ms) : null
+              return {
+                index: idx + 1,
+                session_id: String(s?.session_id || ''),
+                state: inflight > 0 ? 'active' : heldUntil != null ? 'held' : 'occupied',
+                inflight,
+                is_primary: Boolean(s?.is_primary),
+                subagents_running: 0,
+                subagents_queued: 0,
+                subagents_max: null,
+                held_until: heldUntil,
+              }
+            })
+          : []
+        const inFlight = Number(node.in_flight) || 0
+        const seatsUsed = Number(node.active_sessions ?? sessions.length ?? inFlight) || 0
+        let fallbackReason = null
+        if (node.permanent_unschedulable) fallbackReason = node.permanent_reason || 'permanent_unschedulable'
+        else if (node.schedulable === false) fallbackReason = node.unschedulable_reason || 'unschedulable'
+        else if ((Number(node.cooldown_left_ms) || 0) > 0) fallbackReason = node.node_cooldown_reason || 'cooldown'
+        seats[vmId] = {
+          seats_used: seatsUsed,
+          seats_max: liveMaxSessions > 0 ? liveMaxSessions : (limits?.seats ?? 0),
+          queue_depth: rankInfo?.pool_queue_depth ?? 0,
+          inflight: inFlight,
+          sessions,
+          schedule_rank: rankInfo?.schedule_rank ?? null,
+          schedule_rank_reason: rankInfo?.schedule_rank_reason ?? fallbackReason,
+          main_pool: node.main_pool || 'anthropic',
+          ...(node.availability_state ? { availability_state: node.availability_state } : {}),
+          ...(typeof node.restricted === 'boolean' ? { restricted: node.restricted } : {}),
+          ...(Array.isArray(node.restrict_reasons) ? { restrict_reasons: node.restrict_reasons } : {}),
+          ...(Array.isArray(node.unavailable_reasons) ? { unavailable_reasons: node.unavailable_reasons } : {}),
+          ...(Number(node.restriction_until_ms) > 0 ? { restriction_until_ms: Number(node.restriction_until_ms) } : {}),
+          ...(Number(node.effective_sub_weight) > 0 ? { effective_sub_weight: Number(node.effective_sub_weight) } : {}),
+        }
+      }
+      const claudeQueueDepth = pools
+        .filter((p) => String(p?.main_pool || '') === 'anthropic')
+        .reduce((sum, p) => sum + (Number(p?.queue_depth) || 0), 0)
+      return {
+        seats,
+        codex_seats: codexSeats,
+        global_queue_depth: Number(snap.global_queue_depth) || 0,
+        claude_queue_depth: claudeQueueDepth,
+        queue_max: Number(snap.queue_max) || this.config.queue_max,
+        pools,
+        main_pools: snap.main_pools || null,
       }
     }
-    for (const entry of Object.values(seats)) {
-      entry.inflight = 0
-      if (!Array.isArray(entry.sessions)) entry.sessions = []
+    if (
+      this.schedulerRuntime &&
+      typeof this.schedulerRuntime.isCompletelyUnavailable === 'function' &&
+      this.schedulerRuntime.isCompletelyUnavailable() === false
+    ) {
+      void this.schedulerRuntime.fetchLiveSnapshot?.().catch(() => {})
+      return {
+        seats,
+        codex_seats: codexSeats,
+        global_queue_depth: 0,
+        queue_max: this.config.queue_max,
+        pools: [],
+      }
     }
-    for (const [vmId, count] of this.vmInflight) row(vmId).inflight = count
-    return { seats, global_queue_depth, queue_max: this.config.queue_max }
+
+    for (const [vmId, count] of this.vmInflight) {
+      let limits = null
+      try {
+        const vm = this.projectRoot ? getVm(this.projectRoot, vmId) : null
+        limits = vm ? familyLimitsOf(vm, this.config, this.seatCapForVm(vm)) : null
+      } catch {}
+      seats[vmId] = {
+        seats_used: count,
+        seats_max: limits?.seats ?? 0,
+        queue_depth: 0,
+        inflight: count,
+        sessions: [],
+        schedule_rank: null,
+        schedule_rank_reason: null,
+      }
+    }
+    return { seats, codex_seats: codexSeats, global_queue_depth: 0, queue_max: this.config.queue_max }
   }
 }

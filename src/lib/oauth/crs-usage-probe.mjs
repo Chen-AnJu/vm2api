@@ -2,8 +2,13 @@
  * CRS-aligned account status probe.
  * All Anthropic I/O runs as the VM UID (SOCKS egress). Host never calls Anthropic.
  */
+import fs from 'node:fs'
 import { isCrsMock } from '../transport/crs-mock.mjs'
-import { callGoWorker, callWorkerGet } from '../transport/go-worker-client.mjs'
+import { callWorkerGet } from '../transport/go-worker-client.mjs'
+import { callRustKernel, rustKernelPaths } from '../transport/rust-kernel-client.mjs'
+import { runSlotOauth } from '../transport/slot-oauth.mjs'
+import { cragV2KernelActive, readSlotKernelConfig } from '../protocol/crag-print-prompt.mjs'
+import { flattenOauthIdentity, oauthSubscriptionFromProfile } from './oauth-identity.mjs'
 import {
   compareUsageInterpretations,
   fableScopeText,
@@ -14,10 +19,10 @@ import {
 } from './usage-interpret.mjs'
 
 /** Current Max model first; the previous id is only a fallback when this one is missing. */
-export const FABLE_TIER_MODELS = Object.freeze(['claude-fable-5-1', 'claude-fable-5'])
+export const FABLE_TIER_MODELS = Object.freeze(['claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5'])
 export const FABLE_PROBE_MODEL = FABLE_TIER_MODELS[0]
 export const OAUTH_USAGE_PATH = '/api/oauth/usage'
-/** sub2api Extra / Messages 响应头被动采样，不打 GET /api/oauth/usage。 */
+/** 从 Messages 响应头被动采样用量，不发送 GET /api/oauth/usage 请求。 */
 export const PASSIVE_HEADER_SOURCE = 'messages-headers'
 
 export function probeFromPassiveHeaders(unified = {}, nowIso = new Date().toISOString()) {
@@ -292,22 +297,41 @@ export function tierFromFableAttempts(attempts = []) {
   return { tier: null, fable: limited || denied || attempts.filter(Boolean).at(-1) || null }
 }
 
-/** Messages hop that Setup Token can run. Official /usage is not required. */
+/** Messages hop that Setup Token can run via rebuilt CRAG kernel. Never sends raw max_tokens=1 via kin-worker. */
 export async function probeFableEntitlement({
   exec,
   timeoutMs = 20000,
   identity = null,
   models = FABLE_TIER_MODELS,
+  callRebuiltMessages = null,
 } = {}) {
+  const sendProbe =
+    typeof callRebuiltMessages === 'function'
+      ? callRebuiltMessages
+      : (() => {
+          const { socketPath } = rustKernelPaths(exec || {})
+          if (!socketPath || !fs.existsSync(socketPath)) return null
+          const kernelConfig = exec?.homeDir ? readSlotKernelConfig(exec.homeDir) : null
+          const isCrag =
+            cragV2KernelActive({
+              vm: exec?.vm,
+              health: exec?.workerStatus,
+              kernelConfig,
+            }) || Boolean(exec?.vm?.runtime?.kernel_socket)
+          return isCrag ? callRustKernel : null
+        })()
+  if (!sendProbe) {
+    return { tier: null, fable: null }
+  }
   const attempts = []
   for (const model of models) {
-    const fableRes = await callGoWorker({
+    const fableRes = await sendProbe({
       exec,
       timeoutMs,
       identity,
       body: {
         model,
-        max_tokens: 1,
+        max_tokens: 128000,
         messages: [{ role: 'user', content: 'hi' }],
       },
     })
@@ -358,7 +382,14 @@ function mockUsage() {
   }
 }
 
-export async function probeVmUsage({ exec, includeFable = true, timeoutMs = 20000, identity = null } = {}) {
+export async function probeVmUsage({
+  exec,
+  includeFable = true,
+  timeoutMs = 20000,
+  identity = null,
+  slotOauth = runSlotOauth,
+  usageGet = callWorkerGet,
+} = {}) {
   if (!exec) {
     return { ok: false, source: 'official-cc-usage', error: 'no_exec', probed_at: new Date().toISOString() }
   }
@@ -391,7 +422,14 @@ export async function probeVmUsage({ exec, includeFable = true, timeoutMs = 2000
       probed_at: new Date().toISOString(),
     }
   }
-  const usageRes = await callWorkerGet(exec, '/internal/oauth/usage', { timeoutMs })
+  const profileStartedAt = Date.now()
+  const [usageRes, profileRes] = await Promise.all([
+    usageGet(exec, '/internal/oauth/usage', { timeoutMs }),
+    slotOauth(exec, 'profile', { timeoutMs }),
+  ])
+  const profileIdentity = profileRes?.ok ? flattenOauthIdentity(profileRes.body) : null
+  const subscription = profileRes?.ok ? oauthSubscriptionFromProfile(profileRes.body, profileStartedAt) : null
+  const profileTier = subscription?.subscription_type || null
   const usageRateLimited =
     usageRes.status === 429 ||
     isOfficialUsageRateLimited({
@@ -451,6 +489,16 @@ export async function probeVmUsage({ exec, includeFable = true, timeoutMs = 2000
     source: 'official-cc-usage',
     via: usageRes.via || 'go-worker',
     usage_status: usageRes.status,
+    account_tier: profileTier,
+    account_tier_source: profileTier ? 'profile' : null,
+    subscription_type: profileTier,
+    rate_limit_tier: subscription?.rate_limit_tier || null,
+    subscription_profile: subscription,
+    email: profileIdentity?.email || null,
+    account_uuid: profileIdentity?.account_uuid || null,
+    org_uuid: profileIdentity?.org_uuid || null,
+    subscription_error: profileRes?.ok ? null : profileRes?.body?.error?.code || `http_${profileRes?.status || 0}`,
+    profile_error: profileRes?.ok ? null : profileRes?.body?.error?.code || 'profile_unavailable',
     limits_present: usageRes.ok ? isCompleteOAuthUsage(rawBody, parsed) : false,
     usage_scope_missing: usageMissingScope,
     credential_scope_required: usageMissingScope ? 'user:profile' : null,

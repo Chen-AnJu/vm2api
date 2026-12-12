@@ -27,6 +27,7 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { ActiveSessionsList } from './active-sessions-list'
 import {
+  DEFAULT_HIDDEN_COLUMNS,
   readHiddenColumns,
   writeHiddenColumns,
   type LogsTableColumn,
@@ -40,11 +41,22 @@ import {
   LogDetailDialog,
   type DetailState,
 } from './log-detail/log-detail-dialog'
+import { LogsAppearancePopover } from './logs-appearance-popover'
+import {
+  DEFAULT_LOGS_APPEARANCE,
+  loadColumnWidths,
+  loadLogsAppearance,
+  saveColumnWidths,
+  saveLogsAppearance,
+  type LogsAppearancePrefs,
+  type LogsColumnId,
+  type LogsColumnWidths,
+} from './logs-display-prefs'
 import { LogsFullscreen } from './logs-fullscreen'
 import {
   LOGS_QUERY_KEY,
-  USAGE_LOGS_QUERY_KEY,
   logStatsQueryOptions,
+  refreshUsageLogsQueries,
 } from './queries'
 import {
   activeFilterCount,
@@ -82,18 +94,69 @@ export function LogsPage() {
   const [exportOpen, setExportOpen] = useState(false)
   const [detail, setDetail] = useState<DetailState | null>(null)
   const [mutedOverride, setMutedOverride] = useState<string[] | null>(null)
-  const [hiddenColumns, setHiddenColumns] = useState<LogsTableColumn[]>([])
+  const [hiddenColumns, setHiddenColumns] = useState<LogsTableColumn[]>(
+    () => DEFAULT_HIDDEN_COLUMNS
+  )
+  const [columnWidths, setColumnWidths] = useState<LogsColumnWidths>(() =>
+    user ? loadColumnWidths(user) : {}
+  )
+  const [appearance, setAppearance] = useState<LogsAppearancePrefs>(() =>
+    user ? loadLogsAppearance(user) : DEFAULT_LOGS_APPEARANCE
+  )
   useEffect(() => {
-    if (user) setHiddenColumns(readHiddenColumns(user))
+    if (user) {
+      setHiddenColumns(readHiddenColumns(user))
+      setColumnWidths(loadColumnWidths(user))
+      setAppearance(loadLogsAppearance(user))
+    }
   }, [user])
+
+  const handleColumnWidthChange = useCallback(
+    (col: LogsColumnId, width: number) => {
+      setColumnWidths((prev) => {
+        const next: LogsColumnWidths = { ...prev, [col]: width }
+        if (user) saveColumnWidths(user, next)
+        return next
+      })
+    },
+    [user]
+  )
+
+  const handleResetColumnWidth = useCallback(
+    (col: LogsColumnId) => {
+      setColumnWidths((prev) => {
+        if (!(col in prev)) return prev
+        const next: LogsColumnWidths = { ...prev }
+        delete next[col]
+        if (user) saveColumnWidths(user, next)
+        return next
+      })
+    },
+    [user]
+  )
+
+  const handleResetAllColumnWidths = useCallback(() => {
+    setColumnWidths({})
+    if (user) saveColumnWidths(user, {})
+  }, [user])
+
+  const handleAppearanceChange = useCallback(
+    (next: LogsAppearancePrefs) => {
+      setAppearance(next)
+      if (user) saveLogsAppearance(user, next)
+    },
+    [user]
+  )
+
+  const hasCustomWidths = Object.keys(columnWidths).length > 0
 
   // 屏蔽集来自 stats 响应而非 `GET /routing`：后者只对 admin 放行。
   const since = opsSince('1h')
   const stats = useQuery(logStatsQueryOptions(since))
   const muted =
     mutedOverride ?? resolveMutedClasses(stats.data?.muted_error_classes)
-  const errorCollection = (stats.data?.window?.error_collection ||
-    {}) as ErrorCollection
+  const errorCollection = stats.data?.window?.error_collection as
+    ErrorCollection | undefined
 
   const apiFilters = useMemo(
     () => filtersToApi(filters, muted),
@@ -131,14 +194,14 @@ export function LogsPage() {
       applyFilters({ ...filters, errorClass: undefined })
     // 非 admin 只存本地，不触发 PUT（后端 ACL 只放行 GET）。
     if (role === 'admin') saveMuted.mutate(next)
-    void qc.invalidateQueries({ queryKey: USAGE_LOGS_QUERY_KEY })
+    void refreshUsageLogsQueries(qc)
     void qc.invalidateQueries({ queryKey: LOGS_QUERY_KEY })
   }
 
   async function handleRefresh() {
     setIsRefreshing(true)
     await Promise.all([
-      qc.invalidateQueries({ queryKey: USAGE_LOGS_QUERY_KEY }),
+      refreshUsageLogsQueries(qc),
       qc.invalidateQueries({ queryKey: logStatsQueryOptions(since).queryKey }),
     ])
     setTimeout(() => setIsRefreshing(false), 500)
@@ -217,6 +280,7 @@ export function LogsPage() {
       : filters.excludeStatus200
         ? '仅非 2xx'
         : '全部状态',
+    filters.failedOnly ? '所有失败（含流式 200）' : null,
     errorClass
       ? `错误类 ${ERROR_CLASS_META[errorClass]?.label || errorClass}`
       : null,
@@ -224,6 +288,7 @@ export function LogsPage() {
     filters.model ? `模型 ${filters.model}` : null,
     filters.sessionId ? `会话 ${filters.sessionId}` : null,
     filters.endpoint ? `端点 ${filters.endpoint}` : null,
+    filters.q ? `关键词 ${filters.q}` : null,
     filterCount > 0 ? `共 ${filterCount} 项筛选` : null,
   ]
     .filter(Boolean)
@@ -235,29 +300,42 @@ export function LogsPage() {
       description={VIEW_DESCRIPTIONS.logs}
       fluid
     >
-      <div className='space-y-3'>
+      <div className='space-y-2.5 sm:space-y-3'>
         <ActiveSessionsList
           maxHeight='200px'
+          autoRefreshEnabled={!isFullscreen && isAutoRefresh}
           onSelectSession={(sessionId) => {
             applyFilters({ ...filters, sessionId })
             setIsFilterOpen(true)
           }}
         />
-        <ErrorCollectionPanel
-          collection={errorCollection}
-          muted={muted}
-          activeClass={errorClass}
-          onToggleMute={handleToggleMute}
-          onSelectClass={(id) =>
-            applyFilters({
-              ...filters,
-              errorClass: id === errorClass ? undefined : id,
-            })
-          }
-        />
+        {stats.isError && !stats.data ? (
+          <p className='text-sm text-destructive'>错误统计加载失败</p>
+        ) : errorCollection ? (
+          <ErrorCollectionPanel
+            collection={errorCollection}
+            muted={muted}
+            activeClass={errorClass}
+            onToggleMute={handleToggleMute}
+            onSelectClass={(id) =>
+              applyFilters({
+                ...filters,
+                errorClass: id === errorClass ? undefined : id,
+              })
+            }
+            onSelectVm={
+              isAdmin
+                ? (vmId) => {
+                    applyFilters({ ...filters, vmId })
+                    setIsFilterOpen(true)
+                  }
+                : undefined
+            }
+          />
+        ) : null}
         {filterCount > 0 ? <UsageLogsStatsPanel filters={apiFilters} /> : null}
         <Collapsible open={isFilterOpen} onOpenChange={setIsFilterOpen}>
-          <div className='flex items-center justify-between gap-3'>
+          <div className='flex flex-wrap items-center justify-between gap-2 sm:gap-3'>
             <CollapsibleTrigger asChild>
               <button
                 type='button'
@@ -281,7 +359,7 @@ export function LogsPage() {
                 />
               </button>
             </CollapsibleTrigger>
-            <div className='flex items-center gap-1'>
+            <div className='flex flex-wrap items-center gap-1'>
               <Button
                 variant='outline'
                 size='sm'
@@ -291,12 +369,20 @@ export function LogsPage() {
                 <Download className='h-3.5 w-3.5' />
                 导出
               </Button>
-              <ColumnVisibilityDropdown
-                hidden={hiddenColumns}
-                onChange={(next) => {
-                  setHiddenColumns(next)
-                  if (user) writeHiddenColumns(user, next)
-                }}
+              <div className='hidden md:inline-flex'>
+                <ColumnVisibilityDropdown
+                  hidden={hiddenColumns}
+                  onChange={(next) => {
+                    setHiddenColumns(next)
+                    if (user) writeHiddenColumns(user, next)
+                  }}
+                />
+              </div>
+              <LogsAppearancePopover
+                appearance={appearance}
+                onAppearanceChange={handleAppearanceChange}
+                hasCustomWidths={hasCustomWidths}
+                onResetWidths={handleResetAllColumnWidths}
               />
               <Button
                 variant='ghost'
@@ -339,7 +425,7 @@ export function LogsPage() {
             forceMount
             className={cn(!isFilterOpen && 'hidden')}
           >
-            <div className='mt-3 rounded-lg border border-border/60 bg-card p-4'>
+            <div className='mt-3 rounded-lg border border-border/60 bg-card p-3 sm:p-4'>
               <UsageLogsFilters
                 isAdmin={isAdmin}
                 filters={filters}
@@ -354,6 +440,10 @@ export function LogsPage() {
             filters={apiFilters}
             autoRefreshEnabled={!isFullscreen && isAutoRefresh}
             hiddenColumns={hiddenColumns}
+            columnWidths={columnWidths}
+            onColumnWidthChange={handleColumnWidthChange}
+            onResetColumnWidth={handleResetColumnWidth}
+            appearance={appearance}
             onOpenDetail={openDetail}
           />
         </div>
@@ -363,12 +453,20 @@ export function LogsPage() {
         open={exportOpen}
         onOpenChange={setExportOpen}
         currentSummary={currentSummary}
+        currentErrorClass={errorClass}
         onExport={handleExport}
       />
       {isFullscreen ? (
         <LogsFullscreen
           title={VIEW_TITLES.logs}
           filters={apiFilters}
+          columnWidths={columnWidths}
+          onColumnWidthChange={handleColumnWidthChange}
+          onResetColumnWidth={handleResetColumnWidth}
+          hasCustomWidths={hasCustomWidths}
+          onResetAllColumnWidths={handleResetAllColumnWidths}
+          appearance={appearance}
+          onAppearanceChange={handleAppearanceChange}
           onOpenDetail={openDetail}
           onExit={exitFullscreen}
         />

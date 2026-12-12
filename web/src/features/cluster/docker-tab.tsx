@@ -119,7 +119,9 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
     return (
       <div className='space-y-3 text-sm'>
         <p className='text-muted-foreground'>
-          远端 Docker 不可用：{node.health?.docker.error || '检测中'}
+          {node.health?.docker.ok === false
+            ? `远端 Docker 不可用${node.health.docker.error ? `：${node.health.docker.error}` : ''}`
+            : '正在检测远端 Docker'}
         </p>
         <Button
           onClick={() => install.mutate()}
@@ -448,6 +450,7 @@ function ContainerLogs({ base, id }: { base: string; id: string }) {
         `${base}/containers/${encodeURIComponent(id)}/logs?tail=300`
       ),
     refetchInterval: 5000,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     retry: false,
   })

@@ -23,14 +23,16 @@ export function FilterCombobox({
   allLabel,
   searchPlaceholder,
   emptyLabel,
+  ariaLabel,
   loading,
   onChange,
 }: {
   value: string | undefined
-  options: { id: string; name: string }[]
+  options: { id: string; name: string; searchText?: string }[]
   allLabel: string
   searchPlaceholder: string
   emptyLabel: string
+  ariaLabel?: string
   loading?: boolean
   onChange: (value: string | undefined) => void
 }) {
@@ -49,6 +51,7 @@ export function FilterCombobox({
           type='button'
           variant='outline'
           role='combobox'
+          aria-label={ariaLabel}
           aria-expanded={open}
           disabled={loading}
           className='w-full justify-between'
@@ -59,7 +62,10 @@ export function FilterCombobox({
           <ChevronsUpDown className='ml-2 h-4 w-4 shrink-0 opacity-50' />
         </Button>
       </PopoverTrigger>
-      <PopoverContent className='w-[320px] p-0' align='start'>
+      <PopoverContent
+        className='w-[min(320px,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] p-0'
+        align='start'
+      >
         <Command>
           <CommandInput placeholder={searchPlaceholder} />
           <CommandList className='max-h-[250px] overflow-y-auto'>
@@ -79,7 +85,7 @@ export function FilterCombobox({
               {options.map((option) => (
                 <CommandItem
                   key={option.id}
-                  value={`${option.name} ${option.id}`}
+                  value={option.searchText || `${option.name} ${option.id}`}
                   onSelect={() => {
                     onChange(option.id)
                     setOpen(false)

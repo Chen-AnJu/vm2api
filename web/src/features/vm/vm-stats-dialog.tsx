@@ -36,6 +36,7 @@ import {
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtMs, fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { slotCodeOf, slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
 import { accountStatus, vmRunning } from '@/lib/vm-status'
 import {
   fmtHitPct,
@@ -55,10 +56,14 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { SlotIdentity } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
+import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { VmCostByModel } from '@/features/vm/detail-cost-by-model'
-import { vmQueryOptions } from '@/features/vm/queries'
+import { vmStatsDetailQueryOptions } from '@/features/vm/queries'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
-import { VmQuotaActions } from '@/features/vm/usage-windows'
+import {
+  ClaudeQuotaObservations,
+  VmQuotaActions,
+} from '@/features/vm/usage-windows'
 import { vmWindows } from '@/features/vm/vm-rack-model'
 import {
   projectionView,
@@ -391,7 +396,7 @@ export function DistributionChart({
           </PieChart>
         </ResponsiveContainer>
       </div>
-      <div className='min-w-0 overflow-x-auto'>
+      <div className='min-w-0 overflow-x-auto overscroll-y-auto'>
         <table className='w-full text-xs'>
           <thead>
             <tr className='text-muted-foreground'>
@@ -608,7 +613,7 @@ function QuotaWindows({
         w.key === 'fable'
           ? Number(vm.window_fable_cost) || 0
           : (period?.total_cost ??
-            (w.key === '5h' ? fallback.h5 : fallback.d7)),
+            (w.key === '5h' ? fallback.h5 : w.key === '7d' ? fallback.d7 : 0)),
       requests: period ? period.requests : null,
       tokens: period ? periodTokens(period) : null,
     }
@@ -658,10 +663,15 @@ function QuotaWindows({
         title='当前窗口'
         meta='官方价'
       >
-        {current.map((cell) => (
-          <WindowLine key={cell.key} cell={cell} />
-        ))}
+        {current.length ? (
+          current.map((cell) => <WindowLine key={cell.key} cell={cell} />)
+        ) : (
+          <p className='text-xs text-muted-foreground'>
+            API Key 按量计费 · 无订阅窗口
+          </p>
+        )}
         <div className='mt-auto'>
+          <ClaudeQuotaObservations vm={vm} now={now} />
           <VmQuotaActions vm={vm} now={now} />
         </div>
       </WindowCard>
@@ -711,7 +721,7 @@ function QuotaWindows({
 }
 
 function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
-  const detail = useQuery(vmQueryOptions(vm.id))
+  const detail = useQuery(vmStatsDetailQueryOptions(vm.id, Boolean(vm.gemini)))
   const billing = detail.data?.billing
   const usage = billing?.usage_stats ?? null
   const view = summarizeUsageStats(usage)
@@ -720,14 +730,24 @@ function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
 
   return (
     <div className='space-y-3 pb-1'>
-      <div className='flex items-center justify-between gap-3 rounded-xl border border-primary/25 bg-gradient-to-r from-primary/10 to-transparent p-3'>
+      <div className='flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-gradient-to-r from-primary/10 to-transparent p-3'>
         <div className='flex min-w-0 items-center gap-3'>
           <span className='grid size-10 shrink-0 place-items-center rounded-lg bg-primary text-primary-foreground'>
             <BarChart3 className='size-5' />
           </span>
           <div className='min-w-0'>
-            <div className='truncate font-semibold'>
-              {vm.name || vm.email || vm.id}
+            <div className='flex min-w-0 items-center gap-1.5'>
+              {slotCodeOf(vm) ? (
+                <span className='shrink-0 rounded border border-border/70 bg-background/70 px-1.5 py-0.5 font-mono text-[11px] leading-none font-medium text-muted-foreground tabular-nums'>
+                  {slotCodeOf(vm)}
+                </span>
+              ) : null}
+              <div
+                className='truncate font-semibold'
+                title={slotRawEmail(vm) || undefined}
+              >
+                {slotDisplayTitle(vm)}
+              </div>
             </div>
             <div className='text-xs text-muted-foreground'>
               近 {usage?.days ?? 30} 天用量 · 官方价
@@ -737,7 +757,13 @@ function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         <div className='flex shrink-0 items-center gap-1.5'>
           <StatusMark tone={accountStatus(vm)} variant='pill' />
           <span className='text-xs text-muted-foreground'>
-            {vmRunning(vm) ? '运行' : '停止'}
+            {vm.gemini
+              ? vm.gemini.runtime_ready
+                ? '已预热'
+                : '宿主机'
+              : vmRunning(vm)
+                ? '运行'
+                : '停止'}
           </span>
         </div>
       </div>
@@ -749,6 +775,12 @@ function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         loading={detail.isLoading}
       />
 
+      <CredentialLifecyclePanel
+        lifecycle={detail.data?.credential_lifecycle ?? vm.credential_lifecycle}
+        aggregate={detail.data?.credential_aggregate ?? vm.credential_aggregate}
+        history={detail.data?.credential_history ?? vm.credential_history}
+      />
+
       {detail.isLoading ? (
         <div className='space-y-3'>
           <div className='grid grid-cols-2 gap-3 lg:grid-cols-4'>
@@ -757,6 +789,10 @@ function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             ))}
           </div>
           <Skeleton className='h-64 rounded-xl' />
+        </div>
+      ) : detail.isError && !view ? (
+        <div className='grid h-40 place-items-center rounded-xl border text-sm text-destructive'>
+          VM 统计加载失败
         </div>
       ) : !view ? (
         <div className='grid h-40 place-items-center rounded-xl border text-sm text-muted-foreground'>
@@ -778,9 +814,11 @@ function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
               label={`${view.summary.days} 天请求`}
               value={fmtNum(view.summary.requests)}
               hint={
-                view.summary.errors > 0
-                  ? `含 ${fmtNum(view.summary.errors)} 次失败`
-                  : '全部成功'
+                view.summary.requests === 0
+                  ? '窗口内无请求'
+                  : view.summary.errors > 0
+                    ? `含 ${fmtNum(view.summary.errors)} 次失败`
+                    : '全部成功'
               }
             />
             <MetricCard
@@ -835,7 +873,7 @@ function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             <InfoCard
               tone='bg-lime-500/15 text-lime-600 dark:text-lime-400'
               icon={<ClipboardList />}
-              title='7D 请求'
+              title='7 天额度窗口请求'
               rows={[
                 {
                   label: '成功',
@@ -875,7 +913,7 @@ function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   )
 }
 
-/** 查看统计：近 30 天用量的可视化面板，版式参照 sub2api 的 AccountStatsModal。 */
+/** 查看近 30 天用量的可视化面板。 */
 export function VmStatsDialog({
   vm,
   accounts,
@@ -887,11 +925,11 @@ export function VmStatsDialog({
 }) {
   return (
     <Dialog open={vm != null} onOpenChange={onOpenChange}>
-      <DialogContent className='flex max-h-[92vh] flex-col gap-3 sm:max-w-4xl'>
+      <DialogContent className='flex max-h-[90dvh] flex-col gap-3 p-4 sm:max-h-[92vh] sm:max-w-4xl sm:p-6'>
         <DialogHeader>
           <DialogTitle className='flex items-center gap-2 text-base'>
             查看统计
-            {vm ? <SlotIdentity vm={vm} compact /> : null}
+            {vm ? <SlotIdentity vm={vm} compact showSlotCode /> : null}
           </DialogTitle>
           <DialogDescription className='sr-only'>
             近 30 天用量、费用与分布

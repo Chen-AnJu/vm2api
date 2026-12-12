@@ -1,4 +1,4 @@
-import { responsesToolChoice } from '../protocol/codex-convert.mjs'
+import { chatMessageToItems, responsesToolChoice } from '../protocol/codex-convert.mjs'
 
 function flattenSystem(system) {
   if (!system) return ''
@@ -41,18 +41,12 @@ function contentToOpenAI(content) {
 
 export function claudeToOpenAIResponsesRequest(claude = {}) {
   const chat = claudeToOpenAIChatRequest(claude)
-  const input = (chat.messages || []).map((message) => {
-    const text = typeof message.content === 'string' ? message.content : ''
-    if (message.role === 'system') {
-      return { type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }
-    }
-    const role = message.role === 'assistant' ? 'assistant' : 'user'
-    return {
-      type: 'message',
-      role,
-      content: [{ type: role === 'assistant' ? 'output_text' : 'input_text', text }],
-    }
-  })
+  // Reuse chatMessageToItems so multi-turn tool loops survive the conversion:
+  // assistant tool_calls become function_call items and role=tool messages become
+  // function_call_output items. The previous plain-text map silently dropped
+  // both, so a Claude-protocol caller looping tools against an OpenAI endpoint
+  // re-issued the same call forever (the model never saw the tool output).
+  const input = (chat.messages || []).flatMap(chatMessageToItems)
   const out = {
     model: chat.model,
     input,
@@ -141,79 +135,4 @@ export function openaiChatToClaudeMessage(chat = {}) {
       output_tokens: chat.usage?.completion_tokens || 0,
     },
   }
-}
-
-export function createOpenAIChatAssembler() {
-  return { id: '', model: '', text: '', reasoning: '', finish: '', usage: null, done: false }
-}
-
-export function applyOpenAIChatSSELine(line, state) {
-  const raw = String(line || '').trim()
-  if (!raw.startsWith('data:')) return null
-  const data = raw.slice(5).trim()
-  if (!data || data === '[DONE]') {
-    state.done = true
-    return { done: true }
-  }
-  let evt
-  try {
-    evt = JSON.parse(data)
-  } catch {
-    return null
-  }
-  const delta = evt.choices?.[0]?.delta || {}
-  if (evt.id) state.id = evt.id
-  if (evt.model) state.model = evt.model
-  if (delta.content) state.text += delta.content
-  if (delta.reasoning_content) state.reasoning += delta.reasoning_content
-  if (evt.choices?.[0]?.finish_reason) state.finish = evt.choices[0].finish_reason
-  if (evt.usage) state.usage = evt.usage
-  return delta
-}
-
-export function openAIAssemblerToClaude(state) {
-  return openaiChatToClaudeMessage({
-    id: state.id,
-    model: state.model,
-    choices: [
-      {
-        message: {
-          content: state.text || null,
-          reasoning_content: state.reasoning || undefined,
-        },
-        finish_reason: state.finish || 'stop',
-      },
-    ],
-    usage: state.usage,
-  })
-}
-
-export function claudeSSEFromOpenAIDelta(delta, state, flags) {
-  const chunks = []
-  if (!flags.started) {
-    flags.started = true
-    chunks.push({
-      type: 'message_start',
-      message: { id: state.id || 'msg_api', type: 'message', role: 'assistant', content: [] },
-    })
-    chunks.push({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
-  }
-  if (delta?.content) {
-    chunks.push({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: delta.content } })
-  }
-  if (state.done || state.finish) {
-    if (!flags.closed) {
-      flags.closed = true
-      chunks.push({ type: 'content_block_stop', index: 0 })
-      chunks.push({
-        type: 'message_delta',
-        delta: {
-          stop_reason:
-            state.finish === 'tool_calls' ? 'tool_use' : state.finish === 'length' ? 'max_tokens' : 'end_turn',
-        },
-      })
-      chunks.push({ type: 'message_stop' })
-    }
-  }
-  return chunks
 }

@@ -12,8 +12,46 @@ import {
   hasSpendableCodexCredits,
 } from '../protocol/codex-usage.mjs'
 import { openaiClaimsFromIdToken, openaiIdentityFromOauthTokens } from '../oauth/openai-jwt.mjs'
+import { applyUnschedulable } from '../pool/schedule-state.mjs'
+import { buildCodexRuntimeFromVm, getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
+import { createUnifiedComputerIdentity, readComputerProfile } from '../identity/unified-identity.mjs'
+import { RUNTIME_HOST, runtimeKind } from './runtime-kind.mjs'
+import {
+  applyAutoStopPending,
+  clearPendingAutoStop,
+  normalizeDeadSlotReapConfig,
+  sanitizeAutoStop,
+} from './dead-slot-reaper.mjs'
+
+const HARD_DOWN_VM_STATUSES = new Set(['stopped', 'dead', 'error', 'disabled'])
 
 export { isCodexVm }
+
+let activeCodexLifecycleTracker = null
+let activeCodexSlotRegistry = null
+let activeCodexDeadSlotReapConfigGetter = null
+
+export function setCodexSlotTrackers(opts = {}) {
+  if (!opts || typeof opts !== 'object') return
+  if (Object.hasOwn(opts, 'slotRegistry')) activeCodexSlotRegistry = opts.slotRegistry || null
+  if (Object.hasOwn(opts, 'lifecycleTracker')) activeCodexLifecycleTracker = opts.lifecycleTracker || null
+  if (Object.hasOwn(opts, 'getDeadSlotReapConfig')) {
+    activeCodexDeadSlotReapConfigGetter =
+      typeof opts.getDeadSlotReapConfig === 'function' ? opts.getDeadSlotReapConfig : null
+  }
+}
+
+export function getCodexSlotTrackers() {
+  return {
+    slotRegistry: activeCodexSlotRegistry,
+    lifecycleTracker: activeCodexLifecycleTracker,
+    getDeadSlotReapConfig: activeCodexDeadSlotReapConfigGetter,
+  }
+}
+
+export function openaiUsageAccountId(accountId) {
+  return accountId ? `openai:${accountId}` : null
+}
 
 export function codexCredentialPath(projectRoot, vmId) {
   return path.join(projectRoot, 'vms', vmId, 'codex-credentials.json')
@@ -31,8 +69,10 @@ export function readCodexAccounts(projectRoot, vmId) {
 
 export function writeCodexAccounts(projectRoot, vmId, accounts) {
   if (!projectRoot || !vmId) throw new Error('projectRoot and vmId required')
+  const file = codexCredentialPath(projectRoot, vmId)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
   atomicWriteJson(
-    codexCredentialPath(projectRoot, vmId),
+    file,
     { accounts: Array.isArray(accounts) ? accounts.map(enrichCodexAccountIdentity) : [] },
     { mode: 0o600 },
   )
@@ -301,6 +341,34 @@ export function upsertCodexAccount(projectRoot, vmId, patch = {}, { replaceCrede
   if (!accounts.length) accounts.push(cur)
   else accounts[0] = cur
   writeCodexAccounts(projectRoot, vmId, accounts)
+  const store = getActiveCodexRuntimeStore()
+  if (store) {
+    let baseVm = null
+    try {
+      baseVm = readJsonCached(path.join(projectRoot, 'vms', `${vmId}.json`))
+    } catch {}
+    store.patch(
+      vmId,
+      baseVm,
+      (draft) => {
+        draft.email = cur.email || (replaceCredentials ? null : draft.email)
+        draft.chatgpt_account_id = cur.chatgpt_account_id || (replaceCredentials ? null : draft.chatgpt_account_id)
+        draft.chatgpt_plan_type = cur.chatgpt_plan_type || (replaceCredentials ? null : draft.chatgpt_plan_type)
+        draft.subscription_active_until =
+          cur.chatgpt_subscription_active_until || (replaceCredentials ? null : draft.subscription_active_until)
+        if (replaceCredentials) {
+          draft.refresh_error = null
+          draft.refresh_error_at = null
+        }
+      },
+      { critical: replaceCredentials },
+    )
+  }
+  if (cur.email && activeCodexSlotRegistry) {
+    try {
+      activeCodexSlotRegistry.syncSlotMetadata?.({ rawId: vmId, provider: 'openai', email: cur.email })
+    } catch {}
+  }
   return cur
 }
 
@@ -315,8 +383,114 @@ function reconcileCodexLimitedUntil(vm, now = Date.now()) {
   else delete vm.codex.extra.codex_limited_until
 }
 
-export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredits, credits, planType } = {}) {
-  if (!projectRoot || !vmId) throw new Error('projectRoot and vmId required')
+/**
+ * Persist codex OAuth refresh health onto the vm ticket. Without this, a dead
+ * credential lived only in scheduler memory: vm.codex.has_access/has_refresh are
+ * import-time snapshots, so a revoked slot kept looking healthy on the panel for
+ * days (its quota snapshot just went stale). Writing the top-level refresh_error
+ * reuses the panel / availability fallback chains that already read it, and the
+ * next successful quota snapshot clears the mark again. Only structural OAuth
+ * failures should be marked — transient network/upstream errors stay unmarked.
+ */
+export function persistCodexCredentialState(
+  projectRoot,
+  vmId,
+  { error = null, at = null, lifecycleTracker = null, actor = 'system' } = {},
+) {
+  if (!projectRoot || !vmId) return null
+  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
+  let rawVm
+  try {
+    rawVm = readJsonCached(file)
+  } catch {
+    return null
+  }
+  if (!rawVm || typeof rawVm !== 'object') return null
+  const store = getActiveCodexRuntimeStore()
+  const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
+  const vm = store ? structuredClone(store.mergeVm(rawVm)) : { ...rawVm }
+  const code = error ? String(error) : null
+  const prevPendingAutoStop = !code ? sanitizeAutoStop(rawVm.auto_stop || vm.auto_stop) : null
+  const clearedPendingAutoStop = prevPendingAutoStop?.state === 'pending'
+  if (!clearedPendingAutoStop && (vm.refresh_error || null) === code && (vm.codex?.refresh_error || null) === code) {
+    return vm
+  }
+  vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
+  const errorAt = code ? at || new Date().toISOString() : null
+  if (code) {
+    vm.refresh_error = code
+    vm.codex.refresh_error = code
+    vm.codex.refresh_error_at = errorAt
+  } else {
+    delete vm.refresh_error
+    delete vm.codex.refresh_error
+    delete vm.codex.refresh_error_at
+    if (clearedPendingAutoStop) clearPendingAutoStop(vm)
+  }
+  if (bypassVmJson && !clearedPendingAutoStop) {
+    store.noteVmJsonWriteAvoided(1)
+    store.patch(
+      vmId,
+      vm,
+      (draft) => {
+        draft.refresh_error = code
+        draft.refresh_error_at = errorAt
+      },
+      { critical: true },
+    )
+  } else {
+    atomicWriteJson(file, vm, { mode: 0o600 })
+    if (store) {
+      store.patch(
+        vmId,
+        vm,
+        (draft) => {
+          draft.refresh_error = code
+          draft.refresh_error_at = errorAt
+        },
+        { critical: true },
+      )
+    }
+  }
+  if (clearedPendingAutoStop) {
+    const tracker = lifecycleTracker || activeCodexLifecycleTracker
+    try {
+      tracker?.recordEvent?.({
+        slotId: vmId,
+        provider: 'openai',
+        slotCode: vm.slot_code || null,
+        email: vm.codex?.email || vm.email || null,
+        ownerUserId: vm.owner_user_id || null,
+        eventType: 'auto_close_cancelled',
+        reason: 'refresh_recovered',
+        detail: prevPendingAutoStop.reason,
+        actor: actor || 'system',
+        meta: {
+          death_reason: prevPendingAutoStop.reason,
+          detected_at: prevPendingAutoStop.detected_at,
+          previous_due_at: prevPendingAutoStop.due_at,
+        },
+        idempotencyKey: `auto_close_cancelled:${vmId}:${prevPendingAutoStop.detected_at}:refresh_recovered`,
+      })
+    } catch {}
+  }
+  return vm
+}
+
+/**
+ * Codex grant 死亡（token_revoked / invalidated oauth token）：对齐 claude 池
+ * markVmRefreshError 的落点，复用 schedule-state 权威 mutator 写四态
+ * unschedulable（仅操作员导入可清）并停调度。上游吊销文案靠 5 分钟内存 hold
+ * 挡不住，必须落盘摘池，面板才能显示「不可调度 · 凭证吊销」。
+ * 已有其他 unschedulable 诊断（如 organization_disabled）不覆盖，保留原判词。
+ */
+export function markCodexGrantDead(
+  projectRoot,
+  vmId,
+  detail = null,
+  { tokenVersion = null, lifecycleTracker = null, deadSlotReapConfig = null, actor = 'system' } = {},
+) {
+  if (!projectRoot || !vmId) return null
   const file = path.join(projectRoot, 'vms', `${vmId}.json`)
   let vm
   try {
@@ -325,6 +499,106 @@ export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredi
     return null
   }
   if (!vm || typeof vm !== 'object') return null
+  if (vm.unschedulable?.reason) return vm
+  // 磁盘票在本次 401 之后被操作员换新（重导入/revive）：迟到 park 不得打死新票。
+  if (tokenVersion != null && vm.codex?._token_version != null && Number(vm.codex._token_version) > tokenVersion) {
+    return vm
+  }
+  const message = String(detail?.description || detail?.error || detail || '').slice(0, 300) || null
+  // 复用四态权威 mutator：字段推导（schedulable/schedule_manual/…）与 claude 池同源。
+  applyUnschedulable(vm, 'oauth_revoked', { message, upstream: detail?.status || null })
+  if (String(vm.status || '').toLowerCase() === 'running') vm.status = 'paused'
+  const reapCfg = normalizeDeadSlotReapConfig(deadSlotReapConfig ?? activeCodexDeadSlotReapConfigGetter?.() ?? {})
+  const isHardDown = HARD_DOWN_VM_STATUSES.has(String(vm.status || '').toLowerCase())
+  let newlyArmed = false
+  let armedStop = null
+  if (reapCfg.enabled && !isHardDown) {
+    const existingStop = sanitizeAutoStop(vm.auto_stop)
+    const nextStop = applyAutoStopPending(existingStop, {
+      reason: 'oauth_revoked',
+      detail: message,
+      delaySec: reapCfg.delay_sec,
+      unschedulableAt: vm.unschedulable?.at || null,
+    })
+    const unchanged =
+      nextStop.state !== 'pending' ||
+      (existingStop?.state === 'pending' &&
+        existingStop.detected_at === nextStop.detected_at &&
+        existingStop.due_at === nextStop.due_at)
+    if (!unchanged) {
+      vm.auto_stop = nextStop
+      newlyArmed = true
+      armedStop = nextStop
+    }
+  }
+  atomicWriteJson(file, vm, { mode: 0o600 })
+  const store = getActiveCodexRuntimeStore()
+  if (store) {
+    store.patch(
+      vmId,
+      vm,
+      (draft) => {
+        draft.refresh_error = 'oauth_revoked'
+        draft.refresh_error_at = new Date().toISOString()
+      },
+      { critical: true },
+    )
+  }
+  const tracker = lifecycleTracker || activeCodexLifecycleTracker
+  if (tracker) {
+    try {
+      tracker.onCredentialEnded?.({
+        slotId: vmId,
+        provider: 'openai',
+        status: 'revoked',
+        reason: 'oauth_revoked',
+        endDetail: message,
+        actor: actor || 'system',
+      })
+    } catch {}
+    if (newlyArmed && armedStop) {
+      try {
+        tracker.recordEvent?.({
+          slotId: vmId,
+          provider: 'openai',
+          slotCode: vm.slot_code || null,
+          email: vm.codex?.email || vm.email || null,
+          ownerUserId: vm.owner_user_id || null,
+          eventType: 'auto_close_scheduled',
+          reason: 'oauth_revoked',
+          detail: message,
+          actor: actor || 'system',
+          meta: {
+            detected_at: armedStop.detected_at,
+            due_at: armedStop.due_at,
+            delay_sec: armedStop.delay_sec,
+          },
+          idempotencyKey: `auto_close_scheduled:${vmId}:${armedStop.detected_at}:oauth_revoked`,
+        })
+      } catch {}
+    }
+  }
+  return vm
+}
+
+export function persistCodexQuotaSnapshot(
+  projectRoot,
+  vmId,
+  { extra, resetCredits, credits, planType, email, now, slotRegistry = null, lifecycleTracker = null } = {},
+) {
+  if (!projectRoot || !vmId) throw new Error('projectRoot and vmId required')
+  const stampNow = Number.isFinite(now) ? Number(now) : Date.now()
+  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
+  let rawVm
+  try {
+    rawVm = readJsonCached(file)
+  } catch {
+    return null
+  }
+  if (!rawVm || typeof rawVm !== 'object') return null
+  const store = getActiveCodexRuntimeStore()
+  const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
+  const vm = store ? structuredClone(store.mergeVm(rawVm)) : { ...rawVm }
   vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
   if (extra && typeof extra === 'object') {
     vm.codex.extra = { ...(vm.codex.extra || {}), ...extra }
@@ -332,13 +606,17 @@ export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredi
   }
   if (credits) vm.codex.credits = credits
   if (extra && typeof extra === 'object') {
-    reconcileCodexLimitedUntil(vm)
-  } else if (credits && hasSpendableCodexCredits(vm) && vm.codex.extra?.codex_limited_until) {
+    reconcileCodexLimitedUntil(vm, stampNow)
+  } else if (credits && hasSpendableCodexCredits(vm, stampNow) && vm.codex.extra?.codex_limited_until) {
     vm.codex.extra = { ...vm.codex.extra }
     delete vm.codex.extra.codex_limited_until
   }
   const plan = String(planType || '').trim()
   if (plan) vm.codex.plan_type = plan
+  const cleanEmail = firstString(email)
+  if (cleanEmail && cleanEmail !== firstString(vm.codex.email)) {
+    vm.codex.email = cleanEmail
+  }
   if (resetCredits && typeof resetCredits === 'object') {
     vm.codex.reset_credits = {
       available_count: Math.max(0, Number(resetCredits.available_count) || 0),
@@ -350,12 +628,58 @@ export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredi
       fetched_at: resetCredits.fetched_at || new Date().toISOString(),
     }
   }
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
+  // A live quota sample means the credential just worked: clear any stale refresh mark.
+  if (vm.refresh_error || vm.codex?.refresh_error) {
+    delete vm.refresh_error
+    vm.codex = { ...vm.codex }
+    delete vm.codex.refresh_error
+    delete vm.codex.refresh_error_at
+  }
+  vm.updated_at = new Date(stampNow).toISOString()
+  if (bypassVmJson) {
+    store.noteVmJsonWriteAvoided(1)
+    store.put(vmId, buildCodexRuntimeFromVm(vm, { now: stampNow }), { critical: true, now: stampNow })
+  } else {
+    atomicWriteJson(file, vm, { mode: 0o600 })
+    if (store) {
+      store.put(vmId, buildCodexRuntimeFromVm(vm, { now: stampNow }), { critical: true, now: stampNow })
+    }
+  }
+  if (cleanEmail) {
+    try {
+      const accounts = readCodexAccounts(projectRoot, vmId)
+      if (accounts.length && firstString(accounts[0]?.email) !== cleanEmail) {
+        const nextFirst = { ...accounts[0], email: cleanEmail }
+        if (!nextFirst.id || nextFirst.id === 'codex') nextFirst.id = cleanEmail
+        accounts[0] = nextFirst
+        writeCodexAccounts(projectRoot, vmId, accounts)
+      }
+    } catch {}
+    const reg = slotRegistry || activeCodexSlotRegistry
+    const tracker = lifecycleTracker || activeCodexLifecycleTracker
+    try {
+      reg?.syncSlotMetadata?.({ rawId: vmId, provider: 'openai', email: cleanEmail })
+    } catch {}
+    try {
+      const active = tracker?.getSlotLifecycleSummary?.(vmId)
+      if (active && (!active.email || active.email !== cleanEmail)) {
+        tracker?.onCredentialLoaded?.({
+          slotId: vmId,
+          provider: 'openai',
+          credentialKey: active.credential_key,
+          authMethod: active.auth_method,
+          externalAccountId: vm?.codex?.chatgpt_account_id || null,
+          email: cleanEmail,
+        })
+      }
+    } catch {}
+  }
   return vm
 }
 
-export function summarizeCodexSlot(projectRoot, vm = {}) {
+export function summarizeCodexSlot(projectRoot, rawVm = {}) {
+  const store = getActiveCodexRuntimeStore()
+  const vm = store && rawVm?.id ? store.mergeVm(rawVm) : rawVm
   const accounts = projectRoot && vm?.id ? readCodexAccounts(projectRoot, vm.id) : []
   const first = enrichCodexAccountIdentity(accounts[0] || {})
   const extra = vm.codex?.extra || vm.codex_extra || {}
@@ -371,12 +695,222 @@ export function summarizeCodexSlot(projectRoot, vm = {}) {
     email: first.email || vm.codex?.email || vm.email || null,
     expires_at: first.expires_at || vm.codex?.expires_at || null,
     chatgpt_account_id: first.chatgpt_account_id || vm.codex?.chatgpt_account_id || null,
-    chatgpt_subscription_active_until: first.chatgpt_subscription_active_until || null,
-    chatgpt_plan_type: first.chatgpt_plan_type || null,
+    chatgpt_subscription_active_until:
+      first.chatgpt_subscription_active_until || vm.codex?.chatgpt_subscription_active_until || null,
+    chatgpt_plan_type: first.chatgpt_plan_type || vm.codex?.chatgpt_plan_type || null,
     account_count: accounts.length,
     usage,
     reset_credits: vm.codex?.reset_credits || null,
     credits: vm.codex?.credits || null,
     plan_type: vm.codex?.plan_type || null,
+    // 凭证健康状态透出：oauth_revoked=吊销 / refresh_rejected=刷新被拒 / null=健康。
+    // 面板据此显示具体状态而非笼统「受限」。
+    refresh_error: vm.codex?.refresh_error || vm.refresh_error || null,
+    refresh_error_at: vm.codex?.refresh_error_at || null,
+  }
+}
+
+const CODEX_UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+function validCodexInstallationId(value) {
+  const s = String(value || '')
+    .trim()
+    .toLowerCase()
+  return CODEX_UUID_V4_RE.test(s) ? s : ''
+}
+
+function readLegacyCodexInstallationId(vm, projectRoot, existingProfile = null) {
+  const fromProfile = validCodexInstallationId(existingProfile?.device?.installation_id)
+  if (fromProfile) return fromProfile
+  const fromCodex = validCodexInstallationId(vm?.codex?.installation_id)
+  if (fromCodex) return fromCodex
+  if (projectRoot && vm?.id) {
+    try {
+      const file = path.join(projectRoot, 'vms', vm.id, 'run', 'codex-installation-id')
+      const fromFile = validCodexInstallationId(fs.readFileSync(file, 'utf8'))
+      if (fromFile) return fromFile
+    } catch {}
+  }
+  const fromDevice = validCodexInstallationId(vm?.device_id)
+  if (fromDevice) return fromDevice
+  return ''
+}
+
+function proxyBoundIpOf(vm) {
+  const host = String(vm?.proxy?.exit_ip || vm?.proxy?.geo?.ip || vm?.proxy?.host || '').trim()
+  if (!host || host.toLowerCase() === 'local') return null
+  return host
+}
+
+function stripStaleContainerFields(record, { oldType, migratedAt, installationId } = {}) {
+  const next = { ...record }
+  const running = String(next.status || '').toLowerCase() === 'running'
+  next.runtime = {
+    type: RUNTIME_HOST,
+    migrated_from: oldType,
+    migrated_at: migratedAt,
+    stopped: !running,
+  }
+  delete next.runtime_type
+  delete next.container
+  delete next.machine
+  if (installationId) {
+    next.codex = {
+      ...(next.codex && typeof next.codex === 'object' ? next.codex : {}),
+      installation_id: installationId,
+    }
+  }
+  next.updated_at = migratedAt
+  return next
+}
+
+/**
+ * Migrate a legacy Docker/KVM Codex slot to host runtime (`runtime.type = 'host'`).
+ *
+ * - Idempotent: if already `host`, returns `{ ok: true, already_host: true }`.
+ * - Stops and removes any real legacy shell container without touching
+ *   `vms/<id>/codex-credentials.json`, `vm.json` credentials/proxy/stats.
+ * - Preserves legacy `installation_id` (priority: existing `computer-profile.json`
+ *   -> `vm.codex.installation_id` -> `vms/<id>/run/codex-installation-id` -> `vm.device_id`)
+ *   when creating `data/computers/<id>/`.
+ * - Switches `vm.runtime` to `{ type: 'host', migrated_from, migrated_at }` and clears
+ *   stale container metadata.
+ */
+export async function migrateCodexSlotToHost(vm, deps = {}) {
+  if (!vm || typeof vm !== 'object' || !vm.id) {
+    return { ok: false, code: 'vm_required', error: 'vm required' }
+  }
+  if (!isCodexVm(vm)) {
+    return { ok: false, code: 'not_codex_slot', error: 'only Codex slots can migrate to host runtime' }
+  }
+  const projectRoot = String(deps.projectRoot || '').trim()
+  const computerDir = projectRoot ? path.join(projectRoot, 'data', 'computers', vm.id) : ''
+  const readProfile = deps.readProfile || readComputerProfile
+  const existingProfile = computerDir ? readProfile(computerDir) : null
+  const oldType = runtimeKind(vm)
+
+  if (oldType === RUNTIME_HOST) {
+    const installationId = readLegacyCodexInstallationId(vm, projectRoot, existingProfile) || null
+    return {
+      ok: true,
+      vm_id: vm.id,
+      already_host: true,
+      migrated: false,
+      previous_runtime: RUNTIME_HOST,
+      runtime: vm.runtime,
+      installation_id: installationId,
+      container_removed: false,
+      computer_dir: computerDir || null,
+      vm,
+    }
+  }
+
+  let containerRemoved = false
+  if (typeof deps.stopCodexKernel === 'function') {
+    await deps.stopCodexKernel(vm.id)
+  }
+  if (typeof deps.stopContainer === 'function' || typeof deps.destroyContainer === 'function') {
+    if (typeof deps.stopContainer === 'function') {
+      const stopped = await deps.stopContainer(vm)
+      if (stopped?.ok === false) {
+        return {
+          ok: false,
+          code: stopped.code || 'legacy_container_stop_failed',
+          error: stopped.error || 'failed to stop legacy Codex container',
+        }
+      }
+    }
+    if (typeof deps.destroyContainer === 'function') {
+      const destroyed = await deps.destroyContainer(vm)
+      if (destroyed?.ok === false) {
+        return {
+          ok: false,
+          code: destroyed.code || 'legacy_container_destroy_failed',
+          error: destroyed.error || 'failed to destroy legacy Codex container',
+        }
+      }
+      containerRemoved = destroyed?.action === 'removed' || destroyed?.removed === true
+    }
+  } else {
+    const { slotHost } = await import('./slot-host.mjs')
+    const host = slotHost(vm)
+    const stopped = await host.stop(vm)
+    if (stopped?.ok === false) {
+      return {
+        ok: false,
+        code: stopped.code || 'legacy_container_stop_failed',
+        error: stopped.error || 'failed to stop legacy Codex container',
+      }
+    }
+    const destroyed = await host.destroy(vm, { requireConfirmation: false })
+    if (destroyed?.ok === false) {
+      return {
+        ok: false,
+        code: destroyed.code || 'legacy_container_destroy_failed',
+        error: destroyed.error || 'failed to destroy legacy Codex container',
+      }
+    }
+    containerRemoved = destroyed?.action === 'removed'
+  }
+
+  const preservedInstallationId = readLegacyCodexInstallationId(vm, projectRoot, existingProfile)
+  const boundIp = deps.boundIp ?? proxyBoundIpOf(vm)
+  const proxyGeo = deps.proxyGeo ?? (vm.proxy?.geo && typeof vm.proxy.geo === 'object' ? vm.proxy.geo : null)
+  let identityResult = null
+  const createIdentity = deps.createIdentity || (projectRoot ? createUnifiedComputerIdentity : null)
+  if (typeof createIdentity === 'function') {
+    identityResult = await createIdentity({
+      projectRoot,
+      envId: vm.id,
+      outDir: computerDir || undefined,
+      provider: 'codex',
+      platform: 'linux',
+      boundIp,
+      requestIp: boundIp,
+      proxyGeo,
+      ...(preservedInstallationId ? { preserveInstallationId: preservedInstallationId } : {}),
+    })
+  }
+  const installationId =
+    validCodexInstallationId(identityResult?.profile?.device?.installation_id) || preservedInstallationId || null
+  const migratedAt = typeof deps.now === 'function' ? deps.now() : new Date().toISOString()
+
+  let persisted = null
+  if (typeof deps.persistVm === 'function') {
+    persisted = await deps.persistVm(vm.id, (current) =>
+      stripStaleContainerFields(current || vm, { oldType, migratedAt, installationId }),
+    )
+  } else if (projectRoot) {
+    const vmPath = path.join(projectRoot, 'vms', `${vm.id}.json`)
+    let base = vm
+    try {
+      if (fs.existsSync(vmPath)) {
+        const onDisk = readJsonCached(vmPath)
+        if (onDisk && typeof onDisk === 'object') base = onDisk
+      }
+    } catch {}
+    persisted = stripStaleContainerFields(base, { oldType, migratedAt, installationId })
+    if (fs.existsSync(path.dirname(vmPath))) {
+      atomicWriteJson(vmPath, persisted, { mode: 0o600 })
+    }
+  } else {
+    persisted = stripStaleContainerFields(vm, { oldType, migratedAt, installationId })
+  }
+
+  return {
+    ok: true,
+    vm_id: vm.id,
+    already_host: false,
+    migrated: true,
+    previous_runtime: oldType,
+    migrated_from: oldType,
+    migrated_at: migratedAt,
+    runtime: persisted.runtime,
+    installation_id: installationId,
+    installation_id_preserved: Boolean(preservedInstallationId && installationId === preservedInstallationId),
+    container_removed: containerRemoved,
+    computer_dir: identityResult?.computerDir || computerDir || null,
+    computer_profile: identityResult?.profile || existingProfile || null,
+    vm: persisted,
   }
 }

@@ -24,6 +24,20 @@ const FAMILY_ALIASES = new Map([
   ['fable', 'fable'],
 ])
 
+/**
+ * Claude catalog ids are hyphenated; the marketing form callers type is dotted
+ * (claude-opus-5.5 → claude-opus-5-5). Normalize every dotted claude-* id here
+ * instead of listing them one by one, so a new x.y model never has to be added
+ * to a hardcoded map to stay routable. Only digit.digit inside a claude- id is
+ * rewritten: gpt-/codex- ids keep their dots, and dated or already-hyphenated
+ * ids (claude-haiku-4-5-20251001, claude-3-5-haiku) are returned unchanged.
+ */
+export function canonicalizeDottedClaudeId(raw) {
+  const s = String(raw || '')
+  if (!/^claude-/i.test(s)) return s
+  return s.replace(/(\d)\.(\d)/g, '$1-$2')
+}
+
 /** @type {{ at: number, ids: string[], aliases: string[], source: string|null }} */
 let cache = { at: 0, ids: [], aliases: [], source: null }
 
@@ -111,7 +125,7 @@ export function isCatalogModelId(id) {
   if (s.endsWith('-') || s.endsWith('.')) return false
   if (/\.md$/i.test(s)) return false
   if (/^(gpt-[a-z0-9.-]+|codex-[a-z0-9.-]+)$/i.test(s)) return s.split(/[-.]/).length >= 2
-  if (!/^claude-(opus|sonnet|haiku|fable|3)[a-z0-9.-]*$/i.test(s) && s !== 'auto') return false
+  if (!/^claude-(opus|sonnet|haiku|fable|mythos|3)[a-z0-9.-]*$/i.test(s) && s !== 'auto') return false
   if (s === 'auto') return true
   return s.split('-').length >= 3
 }
@@ -126,7 +140,7 @@ export const SEED_MODEL_IDS = Object.freeze(
 )
 
 function modelRank(id) {
-  const body = String(id).replace(/^claude-(opus|sonnet|haiku|fable|3)-/i, '')
+  const body = String(id).replace(/^claude-(opus|sonnet|haiku|fable|mythos|3)-/i, '')
   return body.split(/[-.]/).map((p) => {
     if (/^\d{8}$/.test(p)) return Number(p)
     if (/^\d+$/.test(p)) return Number(p)
@@ -197,7 +211,7 @@ export function resolveCatalogModel(raw, ids = cache.ids) {
   if (!m) return { ok: false, reason: 'empty' }
   const popped = m.split('/').filter(Boolean).pop() || m
   const want1m = hasClaudeCode1mSuffix(popped)
-  const bare = stripClaudeCode1mSuffix(popped)
+  const bare = canonicalizeDottedClaudeId(stripClaudeCode1mSuffix(popped))
   const lower = bare.toLowerCase()
   if (lower === 'auto') return { ok: true, model: 'auto' }
   if (FAMILY_ALIASES.has(lower)) {
@@ -230,17 +244,7 @@ export function resolveCatalogModel(raw, ids = cache.ids) {
 export function setModelCatalog(ids, { source = 'go-slot-worker' } = {}) {
   cache = {
     at: Date.now(),
-    ids: [
-      ...new Set(
-        (ids || [])
-          .map((id) => {
-            if (id === 'claude-fable-5.1') return 'claude-fable-5-1'
-            if (id === 'claude-opus-5.5') return 'claude-opus-5-5'
-            return id
-          })
-          .filter((id) => isCatalogModelId(id)),
-      ),
-    ],
+    ids: [...new Set((ids || []).map(canonicalizeDottedClaudeId).filter((id) => isCatalogModelId(id)))],
     aliases: [...FAMILY_ALIASES.keys()],
     source,
   }
@@ -264,32 +268,191 @@ export function clearModelsCache() {
   cache = { at: 0, ids: [], aliases: [], source: null }
 }
 
+const PARITY_EFFORT_ORDER = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const PARITY_EFFORT_SET = new Set(PARITY_EFFORT_ORDER)
+
+function normalizeParityEfforts(rawList) {
+  if (!Array.isArray(rawList)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of rawList) {
+    const token = String(item || '')
+      .trim()
+      .toLowerCase()
+    if (!token || !PARITY_EFFORT_SET.has(token) || seen.has(token)) continue
+    seen.add(token)
+    out.push(token)
+  }
+  return out
+}
+
+function readThinkingTypeSupported(spec, key) {
+  if (!spec) return false
+  if (Array.isArray(spec)) {
+    return spec.some(
+      (v) =>
+        String(v || '')
+          .trim()
+          .toLowerCase() === key,
+    )
+  }
+  if (typeof spec === 'object') {
+    const val = spec[key]
+    if (typeof val === 'boolean') return val
+    if (val && typeof val === 'object') return val.supported === true
+  }
+  return false
+}
+
+/**
+ * Format model capabilities in Anthropic 2026 `/v1/models` parity shape while preserving
+ * existing flat gateway capability fields (`context_window`, `supports_1m`, `thinking_mode`, etc.).
+ * Kept dependency-free from Gemini policy/catalog to avoid circular imports.
+ */
+export function formatAnthropicParityCapabilities(
+  caps = {},
+  { supportedEfforts = null, defaultEffort: _defaultEffort = null, thinkingTypes = null } = {},
+) {
+  const rawCaps = caps && typeof caps === 'object' ? caps : {}
+  const rawEffortInput = Array.isArray(supportedEfforts)
+    ? supportedEfforts
+    : Array.isArray(rawCaps.supported_efforts)
+      ? rawCaps.supported_efforts
+      : null
+
+  let efforts = []
+  let effortSupported = false
+  if (rawCaps.supports_effort !== false) {
+    if (Array.isArray(rawEffortInput)) {
+      efforts = normalizeParityEfforts(rawEffortInput)
+      effortSupported = efforts.length > 0
+    } else if (rawCaps.supports_effort === true) {
+      efforts = ['low', 'medium', 'high', 'xhigh', 'max']
+      effortSupported = true
+    }
+  }
+
+  const supportsThinkingBase = rawCaps.supports_thinking !== false && rawCaps.thinking_mode !== 'none'
+  let thinkingSupported = false
+  let adaptiveSupported = false
+  let enabledSupported = false
+  if (thinkingTypes != null) {
+    adaptiveSupported = supportsThinkingBase && readThinkingTypeSupported(thinkingTypes, 'adaptive')
+    enabledSupported = supportsThinkingBase && readThinkingTypeSupported(thinkingTypes, 'enabled')
+    thinkingSupported = supportsThinkingBase && (adaptiveSupported || enabledSupported)
+  } else {
+    thinkingSupported =
+      supportsThinkingBase &&
+      (rawCaps.supports_thinking === true ||
+        Boolean(rawCaps.thinking_mode) ||
+        rawCaps.supports_adaptive === true ||
+        rawCaps.supports_interleaved === true)
+    adaptiveSupported =
+      thinkingSupported &&
+      (rawCaps.supports_adaptive === true ||
+        rawCaps.thinking_mode === 'adaptive_only' ||
+        rawCaps.thinking_mode === 'adaptive_or_enabled')
+    enabledSupported =
+      thinkingSupported && rawCaps.thinking_mode !== 'adaptive_only' && rawCaps.requires_adaptive !== true
+  }
+
+  const effortHas = (key) => effortSupported && efforts.includes(key)
+  const xhighSupported = effortHas('xhigh') || effortHas('max')
+
+  return {
+    ...rawCaps,
+    ...(Array.isArray(supportedEfforts) ? { supported_efforts: normalizeParityEfforts(supportedEfforts) } : {}),
+    thinking: {
+      supported: thinkingSupported,
+      types: {
+        adaptive: { supported: adaptiveSupported },
+        enabled: { supported: enabledSupported },
+      },
+    },
+    effort: {
+      supported: effortSupported,
+      ...(effortHas('minimal') ? { minimal: { supported: true } } : {}),
+      low: { supported: effortHas('low') },
+      medium: { supported: effortHas('medium') },
+      high: { supported: effortHas('high') },
+      xhigh: { supported: xhighSupported },
+      max: { supported: xhighSupported },
+    },
+  }
+}
+
+/**
+ * Build an Anthropic 2026 `/v1/models` parity entry while retaining existing flat gateway fields.
+ */
+export function buildAnthropicParityModelEntry(meta = {}) {
+  const m = meta && typeof meta === 'object' ? meta : {}
+  const id = String(m.id || '').trim()
+  const caps = m.capabilities && typeof m.capabilities === 'object' ? m.capabilities : {}
+  const params = m.params && typeof m.params === 'object' ? m.params : {}
+  const supportedEfforts = Array.isArray(m.supportedEfforts)
+    ? m.supportedEfforts
+    : Array.isArray(m.supported_efforts)
+      ? m.supported_efforts
+      : Array.isArray(caps.supported_efforts)
+        ? caps.supported_efforts
+        : null
+  const defaultEffort = m.defaultEffort ?? m.default_effort ?? params.default_effort ?? null
+  const thinkingTypes = m.thinkingTypes ?? m.thinking_types ?? null
+
+  const maxInputRaw = Number(m.max_input_tokens ?? caps.max_input_tokens ?? caps.context_window)
+  const maxInputTokens = Number.isFinite(maxInputRaw) && maxInputRaw > 0 ? maxInputRaw : null
+  const maxTokensRaw = Number(
+    m.max_tokens ?? caps.max_tokens ?? params.max_tokens_cap ?? params.max_tokens_default ?? params.default_max_tokens,
+  )
+  const maxTokens = Number.isFinite(maxTokensRaw) && maxTokensRaw > 0 ? maxTokensRaw : null
+  const ownedBy = m.owned_by || (m.family === 'codex' ? 'openai' : m.family === 'gemini' ? 'google' : 'anthropic')
+
+  return {
+    id,
+    object: 'model',
+    type: 'model',
+    display_name: m.display_name || m.label || id,
+    owned_by: ownedBy,
+    ...(m.family != null ? { family: m.family } : {}),
+    ...(typeof m.enabled === 'boolean' ? { enabled: m.enabled } : {}),
+    ...(m.source != null ? { source: m.source } : {}),
+    ...(m.created_at != null ? { created_at: m.created_at } : {}),
+    ...(maxInputTokens != null ? { max_input_tokens: maxInputTokens } : {}),
+    ...(maxTokens != null ? { max_tokens: maxTokens } : {}),
+    capabilities: formatAnthropicParityCapabilities(caps, {
+      supportedEfforts,
+      defaultEffort,
+      thinkingTypes,
+    }),
+  }
+}
+
 export function listOfficialModels() {
   try {
     loadModelPolicy()
   } catch {}
   const ids = filterPublicModelIds(cache.ids || [])
   return ids.map((id) => {
-    let display = id
-    let extra = {}
+    let meta = {
+      id,
+      display_name: id,
+      owned_by: 'anthropic',
+      source: cache.source || 'model-policy',
+    }
     try {
       const e = getModelEntry(id)
-      display = e.display_name || id
-      extra = {
+      meta = {
+        id,
+        display_name: e.display_name || id,
+        owned_by: e.family === 'codex' ? 'openai' : 'anthropic',
         family: e.family,
         enabled: e.enabled !== false,
+        source: cache.source || 'model-policy',
         capabilities: e.capabilities,
+        params: e.params,
       }
     } catch {}
-    return {
-      id,
-      object: 'model',
-      type: 'model',
-      display_name: display,
-      owned_by: extra.family === 'codex' ? 'openai' : 'anthropic',
-      source: cache.source || 'model-policy',
-      ...extra,
-    }
+    return buildAnthropicParityModelEntry(meta)
   })
 }
 
@@ -312,7 +475,7 @@ export function validateOfficialModel(model) {
   }
 
   const bare = stripClaudeCode1mSuffix(m.split('/').filter(Boolean).pop() || m)
-  const id = bare
+  const id = canonicalizeDottedClaudeId(bare)
 
   if (
     /^(gemini|deepseek|mistral|grok|text-|davinci)/i.test(id) ||

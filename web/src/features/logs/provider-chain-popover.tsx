@@ -19,8 +19,14 @@ import {
   chainItemStatus,
   effectiveMultiplier,
   finalProviderName,
+  isInFlightLog,
+  isStickySelectionReason,
   isSuccessStatus,
+  livePhaseLabel,
+  liveProviderName,
   multiplierBadgeClass,
+  providerDotClass,
+  resolveLiveMeta,
   selectionReasonLabel,
   terminalStateLabel,
   type ChainItemStatus,
@@ -72,67 +78,90 @@ function attemptMeta(item: ProviderChainItem): string[] {
   return parts
 }
 
-/** 单次请求：tooltip 而非 popover（hub Branch B）。粘性命中对应 hub 的会话复用图标。 */
+/** 单次请求：表格仅展示短编号（带平台色点），邮箱/展示名/ID 放悬停 tooltip。 */
 function SingleAttempt({
   name,
+  row,
   item,
 }: {
   name: string
+  row: UsageLogRow
   item: ProviderChainItem | undefined
 }) {
-  const sticky = item?.selectionReason === 'sticky'
+  const sticky = isStickySelectionReason(item?.selectionReason)
+  const dot = providerDotClass(name)
+  const email =
+    item?.vmEmail || row.vmEmail || item?.providerName || row.providerName
+  const displayName = item?.vmDisplayName || row.vmDisplayName
+  const rawVmId = item?.vmId || row.vmId
   return (
     <Tooltip delayDuration={300}>
       <TooltipTrigger asChild>
-        <span className='flex min-w-0 cursor-help items-center gap-1'>
-          <span className='min-w-0 truncate'>{name}</span>
+        <span className='flex min-w-0 cursor-help items-center gap-1.5'>
+          {dot ? (
+            <span
+              aria-hidden='true'
+              className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dot)}
+            />
+          ) : null}
+          <span className='logs-text-mono min-w-0 truncate font-mono'>
+            {name}
+          </span>
           {sticky ? (
             <Link2 className='h-3 w-3 shrink-0 text-violet-500' />
           ) : null}
         </span>
       </TooltipTrigger>
       <TooltipContent side='bottom' align='start' className='max-w-[320px]'>
-        <div className='space-y-2'>
-          <div className='text-xs font-medium'>{name}</div>
+        <div className='space-y-1.5'>
+          <div className='flex items-center gap-1.5 text-xs font-medium'>
+            <span className='font-mono'>{name}</span>
+            {displayName && displayName !== name && displayName !== email ? (
+              <span className='opacity-75'>· {displayName}</span>
+            ) : null}
+          </div>
           {item?.upstreamStatus ? (
             <div className='flex items-center gap-1'>
               <UpstreamStatusBadge code={item.upstreamStatus} />
             </div>
           ) : null}
-          {item ? (
-            <div className='grid grid-cols-2 gap-x-3 gap-y-1 text-[10px]'>
-              {item.providerName ? (
-                <span className='col-span-2'>
-                  <span className='opacity-70'>账号 </span>
-                  {item.providerName}
-                </span>
-              ) : null}
-              {selectionReasonLabel(item.selectionReason) ? (
-                <span>
-                  <span className='opacity-70'>选择方式 </span>
-                  {selectionReasonLabel(item.selectionReason)}
-                </span>
-              ) : null}
-              {item.latencyMs != null ? (
-                <span>
-                  <span className='opacity-70'>耗时 </span>
-                  {formatDuration(item.latencyMs)}
-                </span>
-              ) : null}
-              {item.queueWaitMs != null ? (
-                <span>
-                  <span className='opacity-70'>排队 </span>
-                  {formatDuration(item.queueWaitMs)}
-                </span>
-              ) : null}
-              {item.waitMs ? (
-                <span>
-                  <span className='opacity-70'>调度总耗时 </span>
-                  {formatDuration(item.waitMs)}
-                </span>
-              ) : null}
-            </div>
-          ) : null}
+          <div className='grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]'>
+            {email ? (
+              <span className='col-span-2 break-all'>
+                <span className='opacity-70'>账号 </span>
+                {email}
+              </span>
+            ) : null}
+            {rawVmId && rawVmId !== name ? (
+              <span className='col-span-2 font-mono text-[10px] break-all opacity-75'>
+                ID {rawVmId}
+              </span>
+            ) : null}
+            {item && selectionReasonLabel(item.selectionReason) ? (
+              <span>
+                <span className='opacity-70'>选择方式 </span>
+                {selectionReasonLabel(item.selectionReason)}
+              </span>
+            ) : null}
+            {item?.latencyMs != null ? (
+              <span>
+                <span className='opacity-70'>耗时 </span>
+                {formatDuration(item.latencyMs)}
+              </span>
+            ) : null}
+            {item?.queueWaitMs != null ? (
+              <span>
+                <span className='opacity-70'>排队 </span>
+                {formatDuration(item.queueWaitMs)}
+              </span>
+            ) : null}
+            {item?.waitMs ? (
+              <span>
+                <span className='opacity-70'>调度总耗时 </span>
+                {formatDuration(item.waitMs)}
+              </span>
+            ) : null}
+          </div>
         </div>
       </TooltipContent>
     </Tooltip>
@@ -140,7 +169,7 @@ function SingleAttempt({
 }
 
 /**
- * 供应商单元格 + 决策链 popover（hub `ProviderChainPopover` 的串行重试分支）。
+ * 虚拟机单元格 + 决策链 popover（hub `ProviderChainPopover` 的串行重试分支）。
  * vm2api 的每条 request_attempts 都是一次真实上游请求，按 attemptNumber 排序。
  */
 export function ProviderChainPopover({
@@ -150,9 +179,12 @@ export function ProviderChainPopover({
   row: UsageLogRow
   onChainItemClick: (index: number) => void
 }) {
-  const chain = row.providerChain
+  const chain = row.providerChain ?? []
   const name = finalProviderName(row)
-  if (chain.length <= 1) return <SingleAttempt name={name} item={chain[0]} />
+  const dot = providerDotClass(name)
+  if (chain.length <= 1) {
+    return <SingleAttempt name={name} row={row} item={chain[0]} />
+  }
 
   return (
     <Popover>
@@ -164,7 +196,15 @@ export function ProviderChainPopover({
           aria-label={`${name} - ${chain.length}次`}
         >
           <span className='flex w-full min-w-0 items-center gap-1'>
-            <span className='min-w-0 truncate'>{name}</span>
+            {dot ? (
+              <span
+                aria-hidden='true'
+                className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dot)}
+              />
+            ) : null}
+            <span className='logs-text-mono min-w-0 truncate font-mono'>
+              {name}
+            </span>
             <Badge variant='secondary' className='shrink-0 px-1 text-[10px]'>
               {chain.length}次
             </Badge>
@@ -179,7 +219,7 @@ export function ProviderChainPopover({
         <div className='border-b p-3'>
           <div className='flex items-center justify-between'>
             <h4 className='flex items-center gap-1.5 text-sm font-semibold'>
-              供应商决策链
+              虚拟机决策链
             </h4>
             <Badge variant='outline' className='text-[10px]'>
               {chain.length} 次
@@ -221,7 +261,14 @@ export function ProviderChainPopover({
                 </div>
                 <div className={cn('min-w-0 flex-1 pb-3', isLast && 'pb-0')}>
                   <div className='flex items-center gap-2'>
-                    <span className='truncate text-xs font-medium'>
+                    <span
+                      className='truncate font-mono text-xs font-medium'
+                      title={
+                        [item.vmEmail || item.providerName, item.vmId]
+                          .filter(Boolean)
+                          .join(' · ') || undefined
+                      }
+                    >
                       {chainItemName(item)}
                     </span>
                     {item.upstreamStatus ? (
@@ -233,7 +280,7 @@ export function ProviderChainPopover({
                     ) : null}
                   </div>
                   {attemptMeta(item).length ? (
-                    <p className='mt-0.5 line-clamp-1 text-[10px] text-muted-foreground'>
+                    <p className='mt-0.5 line-clamp-1 text-[11px] text-muted-foreground'>
                       {attemptMeta(item).join(' · ')}
                     </p>
                   ) : null}
@@ -252,7 +299,7 @@ export function ProviderChainPopover({
   )
 }
 
-/** 供应商列：被拦截 chip → 决策链 + 分组倍率 chip。 */
+/** 供应商列：被拦截 chip → 进行中实时节点 → 决策链 + 分组倍率 chip。 */
 export function ProviderCell({
   row,
   onChainItemClick,
@@ -263,7 +310,7 @@ export function ProviderCell({
   if (row.blockedBy) {
     return (
       <span
-        className='inline-flex items-center gap-1 rounded-md bg-orange-100 px-2 py-1 text-xs font-medium text-orange-700 dark:bg-orange-950 dark:text-orange-300'
+        className='logs-text-body inline-flex items-center gap-1 rounded-md bg-orange-100 px-2 py-1 font-medium text-orange-700 dark:bg-orange-950 dark:text-orange-300'
         title={row.blockedReason ?? row.blockedBy}
       >
         <span className='h-1.5 w-1.5 rounded-full bg-orange-600 dark:bg-orange-400' />
@@ -272,6 +319,79 @@ export function ProviderCell({
     )
   }
   const multiplier = effectiveMultiplier(row.groupCostMultiplier)
+  if (isInFlightLog(row)) {
+    const live = resolveLiveMeta(row)
+    const chain = row.providerChain ?? []
+    const activeName = liveProviderName(row)
+    const attempts =
+      live.attemptCount ?? (chain.length > 0 ? chain.length : null)
+    return (
+      <div className='flex min-w-0 flex-col items-start gap-0.5'>
+        <div className='flex w-full min-w-0 items-center gap-1.5 overflow-hidden'>
+          <span className='relative flex h-2 w-2 shrink-0'>
+            <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75' />
+            <span className='relative inline-flex h-2 w-2 rounded-full bg-sky-500' />
+          </span>
+          <div className='min-w-0 flex-1 overflow-hidden'>
+            {chain.length > 1 ? (
+              <ProviderChainPopover
+                row={row}
+                onChainItemClick={onChainItemClick}
+              />
+            ) : (
+              <Tooltip delayDuration={300}>
+                <TooltipTrigger asChild>
+                  <span className='flex min-w-0 cursor-help items-center gap-1'>
+                    <span className='logs-text-mono min-w-0 truncate font-mono'>
+                      {activeName}
+                    </span>
+                    {attempts != null && attempts > 1 ? (
+                      <Badge
+                        variant='secondary'
+                        className='shrink-0 px-1 text-[10px]'
+                      >
+                        第{attempts}次
+                      </Badge>
+                    ) : null}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent
+                  side='bottom'
+                  align='start'
+                  className='max-w-[320px] space-y-1 text-xs'
+                >
+                  <div className='font-medium'>{activeName}</div>
+                  <div className='text-[11px] opacity-80'>
+                    阶段：{livePhaseLabel(live.phase)}
+                    {attempts != null && attempts > 0
+                      ? ` · 第 ${attempts} 次尝试`
+                      : ''}
+                  </div>
+                  {live.accountId || row.providerName ? (
+                    <div className='text-[11px] opacity-80'>
+                      账号：{row.providerName || live.accountId}
+                    </div>
+                  ) : null}
+                </TooltipContent>
+              </Tooltip>
+            )}
+          </div>
+          {multiplier != null ? (
+            <Badge
+              variant='outline'
+              className={cn(
+                'shrink-0 px-1 py-0 text-[10px]',
+                multiplierBadgeClass(multiplier)
+              )}
+              title='分组倍率'
+            >
+              x{multiplier.toFixed(2)}
+            </Badge>
+          ) : null}
+        </div>
+      </div>
+    )
+  }
   return (
     <div className='flex min-w-0 flex-col items-start gap-0.5'>
       <div className='flex w-full min-w-0 items-center gap-1 overflow-hidden'>

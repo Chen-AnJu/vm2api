@@ -10,6 +10,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   changelogQueryOptions,
+  fetchVersionStatus,
   versionQueryOptions,
   type ChangelogEntry,
   type ReleaseStatus,
@@ -18,6 +19,9 @@ import {
 async function copyText(text: string) {
   await navigator.clipboard.writeText(text)
 }
+
+// How long a failing version poll still counts as "the control plane is restarting" during an in-panel upgrade.
+const UPGRADE_RESTART_GRACE_MS = 5 * 60 * 1000
 
 export function AboutPane() {
   const qc = useQueryClient()
@@ -28,13 +32,23 @@ export function AboutPane() {
       upgradeTarget || query.state.data?.upgrade?.state === 'running'
         ? 2000
         : false,
+    refetchIntervalInBackground: false,
   })
   const changelog = useQuery(changelogQueryOptions())
   const [confirmOpen, setConfirmOpen] = useState(false)
   const data = version.data
-  const checkFailed =
-    version.isError || !!data?.source_error || data?.check_status === 'failed'
   const updateRunning = !!upgradeTarget || data?.upgrade?.state === 'running'
+  // A 502 / dropped connection while the control plane restarts is expected, but only for a while: `upgradeTarget`
+  // is cleared only when the backend answers again, so a control plane that never comes back would otherwise be
+  // shown as "restarting" forever. `dataUpdatedAt` stays at the last successful poll for the whole error streak.
+  const restartingDuringUpgrade =
+    updateRunning &&
+    version.isError &&
+    Date.now() - version.dataUpdatedAt < UPGRADE_RESTART_GRACE_MS
+  const checkFailed =
+    (version.isError && !restartingDuringUpgrade) ||
+    !!data?.source_error ||
+    data?.check_status === 'failed'
 
   useEffect(() => {
     if (!upgradeTarget) return
@@ -50,6 +64,16 @@ export function AboutPane() {
       window.location.reload()
     }
   }, [data, upgradeTarget])
+
+  const checkUpdate = useMutation({
+    mutationFn: () => fetchVersionStatus({ refresh: true }),
+    onSuccess: (payload) => {
+      qc.setQueryData(versionQueryOptions().queryKey, payload)
+    },
+    onError: (error: Error) => {
+      toast.error(error.message)
+    },
+  })
 
   const upgrade = useMutation({
     mutationFn: () =>
@@ -74,9 +98,14 @@ export function AboutPane() {
     },
     onError: (error: Error) => {
       setConfirmOpen(false)
-      if (isApiError(error) && error.code === 'host_upgrade_required') {
+      if (
+        isApiError(error) &&
+        (error.code === 'host_upgrade_required' ||
+          error.code === 'pg_migration_required')
+      ) {
         const command =
           (error.data as { command?: string } | undefined)?.command ||
+          data?.migrate_pg_command ||
           data?.upgrade_command
         toast.error(error.message)
         if (command) {
@@ -114,15 +143,16 @@ export function AboutPane() {
           <Button
             size='sm'
             variant='outline'
-            onClick={() => version.refetch()}
-            loading={version.isFetching}
+            disabled={checkUpdate.isPending}
+            onClick={() => checkUpdate.mutate()}
+            loading={version.isFetching || checkUpdate.isPending}
           >
             <RefreshCw />
             检查更新
           </Button>
         </CardHeader>
         <CardContent className='space-y-3'>
-          {version.isError ? (
+          {version.isError && !restartingDuringUpgrade ? (
             <Alert variant='destructive'>
               <AlertTitle>检查失败</AlertTitle>
               <AlertDescription>
@@ -161,19 +191,69 @@ export function AboutPane() {
               <AlertTitle>
                 正在更新到 {upgradeTarget || data?.upgrade?.target}
               </AlertTitle>
-              <AlertDescription>等待后端重启和版本验证。</AlertDescription>
+              <AlertDescription>
+                {restartingDuringUpgrade
+                  ? '控制面正在重启（期间出现 502 或连接中断属正常现象），正在自动重连并等待版本验证，请勿关闭页面。'
+                  : '等待后端重启和版本验证。重启期间面板短暂断开或出现 502 属正常现象，请勿关闭页面或重复发起。'}
+              </AlertDescription>
             </Alert>
           ) : data?.upgrade?.state === 'failed' ? (
             <Alert variant='destructive'>
-              <AlertTitle>更新失败</AlertTitle>
-              <AlertDescription>{data.upgrade.log_command}</AlertDescription>
+              <AlertTitle>
+                更新失败
+                {data.upgrade.target ? `（${data.upgrade.target}）` : ''}
+              </AlertTitle>
+              <AlertDescription className='space-y-1.5'>
+                <p>
+                  常见原因：新版本刚发布时 GHCR
+                  镜像尚在构建（请等待几分钟后重试），或该版本变更了{' '}
+                  <code className='font-mono text-xs'>docker-compose.yml</code>{' '}
+                  服务拓扑（镜像安装的面板升级不会更新 Compose
+                  文件，请改用下方宿主机一键命令）。
+                </p>
+                {data.upgrade.log_command ? (
+                  <p>
+                    排查日志：
+                    <code className='font-mono text-xs'>
+                      {data.upgrade.log_command}
+                    </code>
+                  </p>
+                ) : null}
+              </AlertDescription>
+            </Alert>
+          ) : null}
+          {data?.pg_migration_required ? (
+            <Alert variant='destructive'>
+              <AlertTitle>
+                升级到{' '}
+                {data.latest_tag || `v${data.pg_only_min_version || '2.0.0'}`}{' '}
+                需要先迁移至 PostgreSQL 18 + Redis 8
+              </AlertTitle>
+              <AlertDescription className='space-y-2'>
+                <p>
+                  当前控制面运行在 SQLite。请在宿主机执行下方一键命令选择迁移到
+                  PostgreSQL 18 + Redis 8，或保持锁定在最终 SQLite 兼容版（
+                  {data.sqlite_last_tag || 'v1.5.160'}）。
+                </p>
+                {data.migrate_pg_command ? (
+                  <pre className='overflow-x-auto rounded-md bg-muted px-2.5 py-1.5 font-mono text-xs text-foreground'>
+                    {data.migrate_pg_command}
+                  </pre>
+                ) : null}
+                {data.keep_sqlite_command ? (
+                  <pre className='overflow-x-auto rounded-md bg-muted px-2.5 py-1.5 font-mono text-xs text-foreground'>
+                    {data.keep_sqlite_command}
+                  </pre>
+                ) : null}
+              </AlertDescription>
             </Alert>
           ) : null}
           {data?.needs_wrap_cli_sync ? (
             <Alert>
               <AlertTitle>需要重装槽内 kernel</AlertTitle>
               <AlertDescription>
-                此跨度 changelog 提到 wrap-cli/sync。控制面升完后到内核页重装
+                此跨度 changelog 提到内核同步（兼容
+                API：/api/panel/wrap-cli/sync）。控制面升完后到内核页重装
                 kernel，或给 install.sh 加 --sync-wrap。
               </AlertDescription>
             </Alert>
@@ -199,8 +279,8 @@ export function AboutPane() {
         <CardContent className='space-y-3'>
           <p className='text-sm text-muted-foreground'>
             在宿主机执行。保留 .env / vms / data。本地槽同步 kernel 与
-            CLI；集群槽按同一份 kernel、cli-node 和 Go
-            遥测重建镜像并换容器，不改凭证和指纹。
+            CLI；集群槽按同一份 kernel、cli-node 与 kin-worker / kin-egress
+            重建镜像并换容器，不改凭证和指纹。
           </p>
           <pre className='overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-xs'>
             {data?.upgrade_command ||
@@ -226,6 +306,7 @@ export function AboutPane() {
               disabled={
                 checkFailed ||
                 !data?.update_available ||
+                Boolean(data?.pg_migration_required) ||
                 upgrade.isPending ||
                 updateRunning
               }
@@ -235,6 +316,12 @@ export function AboutPane() {
               从面板发起
             </Button>
           </div>
+          <p className='text-xs text-muted-foreground'>
+            提示：镜像安装下「从面板发起」仅替换控制面镜像，不更新{' '}
+            <code className='font-mono'>docker-compose.yml</code>
+            ，重启期间短暂 502
+            属正常现象。若刚发版镜像尚未就绪或跨版本新增了依赖服务，请在宿主机执行上方一键命令。
+          </p>
         </CardContent>
       </Card>
 
@@ -244,9 +331,20 @@ export function AboutPane() {
         </CardHeader>
         <CardContent className='space-y-4'>
           {entries.length === 0 ? (
-            <p className='text-sm text-muted-foreground'>
-              没有比当前版本更新的条目。
-            </p>
+            changelog.isError ? (
+              <p role='alert' className='text-sm text-destructive'>
+                无法读取 Changelog：
+                {changelog.error instanceof Error
+                  ? changelog.error.message
+                  : '请稍后重试'}
+              </p>
+            ) : (
+              <p className='text-sm text-muted-foreground'>
+                {changelog.isLoading
+                  ? '读取 Changelog…'
+                  : '没有比当前版本更新的条目。'}
+              </p>
+            )
           ) : (
             entries.map((entry) => (
               <ChangelogBlock key={entry.heading} entry={entry} />
@@ -259,7 +357,7 @@ export function AboutPane() {
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
         title={`升级到 ${data?.latest_tag || ''}？`}
-        desc='会更新并重启控制面，面板短暂不可用。完成后自动刷新。保留槽位、配置和数据。'
+        desc='会更新并重启控制面，期间面板会短暂断开或出现 502（属正常现象），完成后自动刷新。镜像安装仅替换控制面镜像、不更新 docker-compose.yml；保留槽位、配置和数据。'
         confirmText='开始升级'
         cancelBtnText='取消'
         destructive
@@ -283,7 +381,7 @@ function ChangelogBlock({ entry }: { entry: ChangelogEntry }) {
           ) : null}
         </h3>
         {entry.needs_wrap_cli_sync ? (
-          <Badge variant='outline'>wrap-cli/sync</Badge>
+          <Badge variant='outline'>需要同步 kernel</Badge>
         ) : null}
       </div>
       {entry.title ? (

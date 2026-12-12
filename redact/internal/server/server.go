@@ -4,6 +4,7 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +22,7 @@ import (
 )
 
 const ProtocolVersion = 1
+const DefaultMaxBodyBytes int64 = 32 << 20
 
 type Policy struct {
 	Secrets      bool            `json:"secrets"`
@@ -65,12 +68,13 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"protocol":      ProtocolVersion,
-		"tag_format":    "R_v1",
-		"scope":         true,
-		"multi_channel": false,
-		"model":         false,
-		"shape":         false,
+		"protocol":           ProtocolVersion,
+		"tag_format":         "R_v1",
+		"scope":              true,
+		"multi_channel":      false,
+		"model":              false,
+		"shape":              false,
+		"request_body_limit": true,
 	})
 }
 
@@ -94,6 +98,7 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) transform(w http.ResponseWriter, r *http.Request, mask bool) {
+	defer r.Body.Close()
 	if !s.allow(w, r) {
 		return
 	}
@@ -108,8 +113,30 @@ func (s *Server) transform(w http.ResponseWriter, r *http.Request, mask bool) {
 		http.Error(w, "invalid_redaction_config", http.StatusBadRequest)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+	// The authenticated caller supplies the live gateway limit on each operation,
+	// so changing it does not restart the helper and lose its scope mappings.
+	limit := DefaultMaxBodyBytes
+	if raw := r.Header.Get("X-Kin-Redact-Max-Body-Bytes"); raw != "" {
+		limit, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || limit <= 0 {
+			http.Error(w, "invalid_redaction_config", http.StatusBadRequest)
+			return
+		}
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"error": map[string]any{
+					"type":    "invalid_request_error",
+					"code":    "redaction_body_too_large",
+					"message": "redaction body exceeds the configured request body limit",
+					"details": map[string]any{"retryable": false},
+				},
+			})
+			return
+		}
 		http.Error(w, "redaction_unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -167,22 +194,11 @@ func (s *Server) release(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) allow(w http.ResponseWriter, r *http.Request) bool {
-	if subtleEq(r.Header.Get("X-Kin-Redact-Capability"), s.cap) {
+	if s.cap != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Kin-Redact-Capability")), []byte(s.cap)) == 1 {
 		return true
 	}
 	http.Error(w, "unauthorized", http.StatusUnauthorized)
 	return false
-}
-
-func subtleEq(got, want string) bool {
-	if len(got) != len(want) || want == "" {
-		return false
-	}
-	var diff byte
-	for i := range []byte(want) {
-		diff |= got[i] ^ want[i]
-	}
-	return diff == 0
 }
 
 func policyFrom(r *http.Request) (Policy, error) {
@@ -325,27 +341,52 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// LoadOrCreateKey reads a 32-byte key or creates one with mode 0600.
-// Read and write errors are returned; a short or missing key is never ignored.
+// LoadOrCreateKey reads a 32-byte key or creates one atomically with mode 0600.
+// Concurrent first-boot callers (e.g. blue/green helpers sharing data/redact)
+// link a populated temp file so losers adopt the winner's key without truncation.
 func LoadOrCreateKey(path string) ([]byte, error) {
-	b, err := os.ReadFile(path)
-	if err == nil {
+	readKey := func() ([]byte, error) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
 		if len(b) != 32 {
 			return nil, errors.New("redact key has the wrong length")
 		}
 		return b, nil
 	}
-	if !os.IsNotExist(err) {
-		return nil, err
+	if b, err := readKey(); err == nil || !os.IsNotExist(err) {
+		return b, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, buf, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".redact-key-*")
+	if err != nil {
+		return nil, err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	if _, err := tmp.Write(buf); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Link(tmpName, path); err != nil {
+		if os.IsExist(err) {
+			return readKey()
+		}
 		return nil, err
 	}
 	return buf, nil

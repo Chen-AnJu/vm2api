@@ -39,12 +39,14 @@ export function ActiveFiltersDisplay({
       label: 'API 密钥',
       value: nameOf(options?.keys, filters.keyId),
     })
-  if (isAdmin && filters.vmId)
+  if (isAdmin && filters.vmId) {
+    const matchedVm = options?.vms?.find((item) => item.id === filters.vmId)
     chips.push({
       key: 'vmId',
-      label: '供应商',
-      value: nameOf(options?.vms, filters.vmId),
+      label: '虚拟机',
+      value: matchedVm?.code || matchedVm?.name || filters.vmId,
     })
+  }
   if (filters.sessionId)
     chips.push({
       key: 'sessionId',
@@ -65,6 +67,21 @@ export function ActiveFiltersDisplay({
       label: '日期范围',
       value: start === end ? start : `${start} - ${end}`,
     })
+  } else if (filters.startTime != null) {
+    chips.push({
+      key: 'time',
+      label: '起始时间',
+      value: format(new Date(filters.startTime), 'yyyy-MM-dd HH:mm:ss'),
+    })
+  } else if (filters.endTime != null) {
+    chips.push({
+      key: 'time',
+      label: '截止时间',
+      value: format(
+        new Date(inclusiveEndFromExclusive(filters.endTime)),
+        'yyyy-MM-dd HH:mm:ss'
+      ),
+    })
   }
   if (filters.model)
     chips.push({ key: 'model', label: '模型', value: filters.model })
@@ -79,12 +96,18 @@ export function ActiveFiltersDisplay({
   if (filters.protocol)
     chips.push({ key: 'protocol', label: '协议', value: filters.protocol })
   if (filters.excludeStatus200)
-    chips.push({ key: 'status', label: '状态码', value: '!200' })
+    chips.push({ key: 'status', label: '状态码', value: '仅非 2xx' })
   else if (filters.statusCode != null)
     chips.push({
       key: 'status',
       label: '状态码',
       value: String(filters.statusCode),
+    })
+  if (filters.failedOnly)
+    chips.push({
+      key: 'failedOnly',
+      label: '失败终态',
+      value: '所有失败（含流式 200）',
     })
   if ((filters.minRetry ?? 0) > 0)
     chips.push({
@@ -100,6 +123,8 @@ export function ActiveFiltersDisplay({
     })
   if (filters.debugOnly)
     chips.push({ key: 'debugOnly', label: 'Debug 采样', value: '已开启' })
+  if (filters.q?.trim())
+    chips.push({ key: 'q', label: '关键词', value: filters.q.trim() })
 
   if (!chips.length) return null
 
@@ -120,7 +145,7 @@ export function ActiveFiltersDisplay({
   return (
     <div className='-mb-1 flex [scrollbar-width:none] flex-wrap items-center gap-2 overflow-x-auto pb-1'>
       <span className='shrink-0 text-xs font-medium text-muted-foreground'>
-        已激活筛选:
+        筛选条件:
       </span>
       {chips.map((chip) => (
         <Badge

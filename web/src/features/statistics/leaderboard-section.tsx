@@ -1,5 +1,5 @@
-import { type ReactNode, useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { type ReactNode, useContext, useMemo, useState } from 'react'
+import { QueryClientContext, useQuery } from '@tanstack/react-query'
 import type {
   LeaderboardEntry,
   LeaderboardScope,
@@ -33,23 +33,26 @@ import {
 } from '@/components/ui/table'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { EntryName } from './leaderboard-card'
-import { leaderboardQueryOptions } from './queries'
+import { LEADERBOARD_DEFAULT_LIMIT, leaderboardQueryOptions } from './queries'
+import { STATS_RANGES } from './stats-format'
 
-const PERIODS: { id: StatsRange; label: string; empty: string }[] = [
-  { id: 'today', label: '今日', empty: '今日暂无数据' },
-  { id: '7days', label: '7天', empty: '暂无数据' },
-  { id: '30days', label: '30天', empty: '暂无数据' },
-  { id: 'thisMonth', label: '本月', empty: '本月暂无数据' },
-]
+const PERIODS: { id: StatsRange; label: string; empty: string }[] =
+  STATS_RANGES.map((range) => ({
+    ...range,
+    empty:
+      range.id === 'today'
+        ? '今日暂无数据'
+        : range.id === 'thisMonth'
+          ? '本月暂无数据'
+          : '暂无数据',
+  }))
 
 const SCOPE_LABELS: Record<LeaderboardScope, string> = {
   user: '用户',
   key: '密钥',
-  vm: '供应商',
+  vm: '虚拟机',
   model: '模型',
 }
-
-const LIMIT = 50
 
 type SortKey =
   | 'totalRequests'
@@ -208,7 +211,7 @@ export function LeaderboardSection({
   scope,
   onScopeChange,
   scopeLabels,
-  entryLimit = LIMIT,
+  entryLimit = LEADERBOARD_DEFAULT_LIMIT,
 }: {
   scopes: LeaderboardScope[]
   tz: string
@@ -217,11 +220,22 @@ export function LeaderboardSection({
   scopeLabels?: Partial<Record<LeaderboardScope, string>>
   entryLimit?: number
 }) {
+  const queryClient = useContext(QueryClientContext)
   const [period, setPeriod] = useState<StatsRange>('today')
   const [sortKey, setSortKey] = useState<SortKey | null>(null)
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const board = useQuery(leaderboardQueryOptions(period, scope, entryLimit, tz))
   const entries = board.data?.entries
+
+  const prefetchBoard = (
+    nextPeriod: StatsRange,
+    nextScope: LeaderboardScope
+  ) => {
+    if (!queryClient || (nextPeriod === period && nextScope === scope)) return
+    void queryClient.prefetchQuery(
+      leaderboardQueryOptions(nextPeriod, nextScope, entryLimit, tz)
+    )
+  }
 
   const sorted = useMemo(() => {
     const rows = entries ?? []
@@ -270,7 +284,12 @@ export function LeaderboardSection({
               }}
             >
               {scopes.map((item) => (
-                <TabsTrigger key={item} value={item}>
+                <TabsTrigger
+                  key={item}
+                  value={item}
+                  onMouseEnter={() => prefetchBoard(period, item)}
+                  onFocus={() => prefetchBoard(period, item)}
+                >
                   {scopeLabels?.[item] ?? SCOPE_LABELS[item]}
                 </TabsTrigger>
               ))}
@@ -279,7 +298,7 @@ export function LeaderboardSection({
         </div>
       </div>
 
-      <div className='mb-6 flex items-center gap-1'>
+      <div className='mb-6 flex flex-wrap items-center gap-1'>
         {PERIODS.map((item) => (
           <Button
             key={item.id}
@@ -287,13 +306,15 @@ export function LeaderboardSection({
             size='sm'
             className='h-8'
             onClick={() => setPeriod(item.id)}
+            onMouseEnter={() => prefetchBoard(item.id, scope)}
+            onFocus={() => prefetchBoard(item.id, scope)}
           >
             {item.label}
           </Button>
         ))}
       </div>
 
-      {board.isLoading ? (
+      {board.isLoading || board.isPlaceholderData ? (
         <Card>
           <CardContent className='space-y-4 py-6'>
             <div className='space-y-2'>
@@ -338,7 +359,9 @@ export function LeaderboardSection({
                 <TableHeader>
                   <TableRow>
                     <TableHead className='w-24'>排名</TableHead>
-                    <TableHead>{SCOPE_LABELS[scope]}</TableHead>
+                    <TableHead>
+                      {scopeLabels?.[scope] ?? SCOPE_LABELS[scope]}
+                    </TableHead>
                     {COLUMNS.map((col) => (
                       <TableHead
                         key={col.key}

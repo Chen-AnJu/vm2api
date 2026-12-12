@@ -1,12 +1,16 @@
 import { useState } from 'react'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
+// 与 vendor-icons.tsx 同一套深导入：Mono 版是 currentColor，能压在品牌色底上。
+import AnthropicMark from '@lobehub/icons/es/Anthropic/components/Mono'
 import {
   Activity,
   ChevronDown,
   Copy,
   Ellipsis,
   Globe,
+  Loader2,
   Lock,
+  Network,
   Pencil,
   Power,
   PowerOff,
@@ -16,6 +20,7 @@ import {
 import { fmtAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -24,8 +29,10 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { StatusMark } from '@/components/status-mark'
+import { anthropicBadgeView } from './proxy-anthropic'
 import { ProxyBindPicker } from './proxy-bind-picker'
 import { type ProxyHover, useProxyHovered } from './proxy-hover'
+import { proxySchemeText } from './proxy-scheme'
 import { SeatCells } from './proxy-seats'
 import {
   LOCAL_PROXY_HINT,
@@ -49,9 +56,10 @@ import {
 } from './proxy-tone'
 import { VM_DRAG_TYPE, VmChip } from './vm-chip'
 
-/** 测通 / 测地理 / 启停 / 绑定只有管理员能调；不给对应回调就不显示入口。 */
+/** 测通 / 测 Anthropic / 测地理 / 启停 / 绑定只有管理员能调；不给对应回调就不显示入口。 */
 export type ProxyRowActions = {
   onProbe?: (id: string) => void
+  onAnthropicProbe?: (id: string) => void
   onGeo?: (id: string) => void
   onCopy: (id: string) => void
   onEdit: (id: string) => void
@@ -65,6 +73,7 @@ export type ProxyRowActions = {
 /** 各类进行中的请求落在哪一行，用于行内转圈而不是整表禁用。 */
 export type ProxyRowPending = {
   probe: string
+  anthropic: string
   geo: string
   copy: string
   toggle: string
@@ -75,9 +84,20 @@ export type ProxyRowPending = {
 /**
  * 表头与每一行共用的列模板。列表容器宽于 `@3xl` 才对齐成表格；更窄时行退回
  * 两行的卡片排布，表头隐藏、改用工具条里的排序下拉。
+ * Anthropic 列在 `@3xl`–`@5xl` 之间只留 36px 放图标（含偏慢三角）（读数在悬停提示与 aria-label 里），
+ * 宽于 `@5xl` 才放开 80px 显示读数；徽章文字的显隐用 `ANTHROPIC_TEXT_CLS` 与之对齐。
+ * 表头和每一行是各自独立的网格：最后的操作列必须是定宽（行里是测通 + 菜单两个 28px 按钮），
+ * 写成 `auto` 时表头那格是 0 宽、行里约 56px，fr 列分到的宽度不同，整行内容就比表头往左错开。
  */
 export const PROXY_ROW_GRID =
-  '@3xl/plist:grid @3xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_88px_minmax(0,1.3fr)_auto] @3xl/plist:items-center @3xl/plist:gap-x-3'
+  '@3xl/plist:grid @3xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_88px_minmax(0,1.3fr)_56px] @5xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_88px_minmax(0,1.3fr)_56px] @3xl/plist:items-center @3xl/plist:gap-x-3'
+
+export const PROXY_ROW_GRID_SELECT =
+  '@3xl/plist:grid @3xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_88px_minmax(0,1.3fr)_56px] @5xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_88px_minmax(0,1.3fr)_56px] @3xl/plist:items-center @3xl/plist:gap-x-3'
+
+/** 行内点到这些元素时不触发批量选中。 */
+const ROW_INTERACTIVE =
+  'button, a, input, select, textarea, label, [role="switch"], [role="checkbox"], [role="menuitem"], [data-row-stop]'
 
 /** 行内最多铺几片槽位，再多折成「+N」，展开后看全。 */
 const INLINE_CHIPS = 2
@@ -96,6 +116,8 @@ export function ProxyRow({
   dragVm,
   pending,
   actions,
+  selected,
+  onToggleSelect,
 }: {
   proxy: VmProxySnap
   vms: Vm[]
@@ -107,6 +129,8 @@ export function ProxyRow({
   dragVm: string
   pending: ProxyRowPending
   actions: ProxyRowActions
+  selected?: boolean
+  onToggleSelect?: (id: string, shiftKey?: boolean) => void
 }) {
   const id = proxy.id || ''
   const { onBind, onUnbind, onProbe } = actions
@@ -143,9 +167,12 @@ export function ProxyRow({
       : ''
   const hidden = Math.max(0, ids.length - INLINE_CHIPS)
 
+  const selectable = Boolean(onToggleSelect)
+
   return (
     <li
       id={`proxy-row-${id}`}
+      data-selected={selectable && selected ? 'true' : undefined}
       onMouseEnter={() => hover.set(id)}
       onMouseLeave={() => hover.set('')}
       onDragOver={(e) => {
@@ -171,6 +198,10 @@ export function ProxyRow({
         dead && 'bg-red-1/60',
         lit && !dragVm && 'bg-accent/40',
         open && !lit && 'bg-muted/25',
+        selectable &&
+          selected &&
+          !over &&
+          'bg-primary/[0.06] shadow-[inset_2px_0_0_var(--primary)]',
         dragVm && !accepts && !alreadyHere && 'opacity-40',
         accepts &&
           'shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--primary)_35%,transparent)]',
@@ -178,18 +209,46 @@ export function ProxyRow({
       )}
     >
       <div
+        onClick={
+          onToggleSelect
+            ? (e) => {
+                if (
+                  (e.target as HTMLElement | null)?.closest(ROW_INTERACTIVE)
+                ) {
+                  return
+                }
+                onToggleSelect(id, e.shiftKey)
+              }
+            : undefined
+        }
         className={cn(
           'flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5',
-          PROXY_ROW_GRID
+          selectable ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID,
+          selectable && 'cursor-pointer'
         )}
       >
+        {onToggleSelect ? (
+          <div className='flex shrink-0 items-center justify-center'>
+            <Checkbox
+              checked={Boolean(selected)}
+              aria-label={`选择 ${name}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                onToggleSelect(id, e.shiftKey)
+              }}
+            />
+          </div>
+        ) : null}
         <button
           type='button'
           aria-expanded={open}
           aria-controls={detailId}
           onClick={() => setOpen((v) => !v)}
           title={open ? '收起详情' : '展开详情'}
-          className='group/name flex min-w-0 basis-full items-center gap-2 rounded-sm text-start focus-visible:outline-2 focus-visible:outline-ring @3xl/plist:basis-auto'
+          className={cn(
+            'group/name flex min-w-0 items-center gap-2 rounded-sm text-start focus-visible:outline-2 focus-visible:outline-ring @3xl/plist:basis-auto',
+            selectable ? 'basis-[calc(100%-32px)]' : 'basis-full'
+          )}
         >
           <ChevronDown
             aria-hidden='true'
@@ -242,6 +301,8 @@ export function ProxyRow({
         <StatusMark tone={proxyStatusTone(proxy)} />
 
         <Latency proxy={proxy} local={local} />
+
+        <AnthropicBadge proxy={proxy} pending={pending.anthropic === id} />
 
         <div
           role='meter'
@@ -375,7 +436,7 @@ function RowMenu({
   actions: ProxyRowActions
 }) {
   const id = proxy.id || ''
-  const { onGeo, onToggleEnabled } = actions
+  const { onGeo, onAnthropicProbe, onToggleEnabled } = actions
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -385,13 +446,24 @@ function RowMenu({
           className='size-7'
           aria-label='更多操作'
           loading={
-            pending.geo === id || pending.copy === id || pending.toggle === id
+            pending.geo === id ||
+            pending.anthropic === id ||
+            pending.copy === id ||
+            pending.toggle === id
           }
         >
           <Ellipsis />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align='end' className='w-44'>
+        {onAnthropicProbe ? (
+          <DropdownMenuItem
+            disabled={!anthropicCheckable(proxy)}
+            onSelect={() => onAnthropicProbe(id)}
+          >
+            <Network />测 Anthropic
+          </DropdownMenuItem>
+        ) : null}
         {onGeo ? (
           <DropdownMenuItem
             disabled={!!proxy.blocked_reason}
@@ -432,8 +504,11 @@ function RowMenu({
   )
 }
 
-/** 展开详情：行里省掉的全部信息与绑定管理。不重复行内已有的状态 / 延迟 / 席位读数。 */
-function ProxyDetail({
+/**
+ * 展开详情：行里省掉的全部信息与绑定管理。不重复行内已有的状态 / 延迟 / 席位读数。
+ * 导出只为让测试在不点开行的情况下直接渲染它。
+ */
+export function ProxyDetail({
   id,
   proxy,
   vms,
@@ -463,8 +538,9 @@ function ProxyDetail({
   actions: ProxyRowActions
 }) {
   const pxId = proxy.id || ''
-  const { onBind, onUnbind, onGeo, onToggleEnabled } = actions
+  const { onBind, onUnbind, onGeo, onAnthropicProbe, onToggleEnabled } = actions
   const geo = proxy.geo
+  const anthropic = anthropicBadgeView(proxy)
   // 本地代理一台 VPS 一条：绑定入口只列这台机器上的槽位。
   const pickable = local
     ? vms.filter((vm) => localProxyFitsNode(proxy, vm.node_id ?? null))
@@ -496,6 +572,7 @@ function ProxyDetail({
             </span>
           ) : null}
           <span className='text-muted-foreground'>
+            {local ? '' : ` · ${proxySchemeText(proxy.scheme)}`}
             {proxy.has_auth ? ' · 有账密' : ' · 无账密'}
             {proxy.address_family === 6 ? ' · IPv6' : ''}
           </span>
@@ -541,6 +618,17 @@ function ProxyDetail({
             </span>
           ) : null}
         </DetailField>
+        <DetailField label='Anthropic'>
+          <span
+            className={cn(
+              anthropic.kind === 'failed'
+                ? 'text-red-3'
+                : 'text-muted-foreground'
+            )}
+          >
+            {anthropic.title}
+          </span>
+        </DetailField>
         <DetailField label='已绑槽位'>
           <div className='space-y-1.5'>
             <div className='flex flex-wrap items-center gap-1'>
@@ -571,6 +659,18 @@ function ProxyDetail({
         </DetailField>
       </dl>
       <div className='flex flex-wrap gap-1.5'>
+        {onAnthropicProbe ? (
+          <Button
+            size='sm'
+            variant='outline'
+            className='h-7 text-xs'
+            onClick={() => onAnthropicProbe(pxId)}
+            loading={pending.anthropic === pxId}
+            disabled={!anthropicCheckable(proxy)}
+          >
+            <Network aria-hidden='true' />测 Anthropic
+          </Button>
+        ) : null}
         {onGeo ? (
           <Button
             size='sm'
@@ -653,7 +753,7 @@ function DetailField({
 }
 
 /** 地区：国家代码 · 城市，一行。时区、ISP 在悬停提示和展开详情里。 */
-function GeoText({
+export function GeoText({
   proxy,
   local = false,
 }: {
@@ -689,9 +789,87 @@ function GeoText({
   )
 }
 
+/** 与 PROXY_ROW_GRID 的 36px / 80px 两档对齐：表格排布且容器不足 `@5xl` 时只留图标。 */
+export const ANTHROPIC_TEXT_CLS = '@3xl/plist:@max-5xl/plist:sr-only'
+
+/** 只有被策略屏蔽的行（如 IPv6 已关闭）不能检测；节点本机行经节点出口照常检测。 */
+function anthropicCheckable(proxy: VmProxySnap): boolean {
+  return !proxy.blocked_reason
+}
+
+const ANTHROPIC_TONE = {
+  ok: 'bg-brand-anthropic text-brand-anthropic-fg',
+  failed: 'bg-muted text-red-3 ring-1 ring-red-3/70 ring-inset',
+  idle: 'bg-muted/60 text-muted-foreground',
+  unsupported: 'bg-muted/60 text-muted-foreground',
+} as const
+
+/**
+ * 到 api.anthropic.com 的检测结果：Anthropic 图标 + 延迟。纯信息，和左边那个
+ * 「到代理本身」的延迟分开看。四种状态靠文字区分（—、NNms、失败），不只靠颜色；
+ * 偏慢另加三角标记。检测中保留上一次的读数，把图标换成转圈。
+ */
+function AnthropicBadge({
+  proxy,
+  pending,
+}: {
+  proxy: VmProxySnap
+  pending: boolean
+}) {
+  const view = anthropicBadgeView(proxy)
+  return (
+    <span
+      role='img'
+      aria-label={pending ? `${view.aria}（检测中）` : view.aria}
+      aria-busy={pending || undefined}
+      title={view.title}
+      data-anthropic-state={view.kind}
+      data-slow={view.slow ? 'true' : undefined}
+      data-pending={pending ? 'true' : undefined}
+      className={cn(
+        'inline-flex h-5 w-fit shrink-0 items-center gap-[3px] rounded-md px-1 text-[11px] leading-none font-medium whitespace-nowrap tabular-nums',
+        ANTHROPIC_TONE[view.kind]
+      )}
+    >
+      {pending ? (
+        <Loader2 className='size-3 animate-spin' aria-hidden='true' />
+      ) : (
+        <AnthropicMark className='size-3' aria-hidden='true' />
+      )}
+      <span className={ANTHROPIC_TEXT_CLS}>{view.text}</span>
+      {view.slow ? (
+        <TriangleAlert className='size-2.5' aria-hidden='true' />
+      ) : null}
+    </span>
+  )
+}
+
+/**
+ * 表头里的 Anthropic 单元格。窄档（36px）只留图标，文字降级为读屏专用；
+ * 但 `sr-only` 是绝对定位，直接挂在网格子项上会让这个单元格退出网格流，
+ * 后面的表头整体左移一格。所以外层始终是占位的网格子项，只降级里面的文字。
+ */
+export function AnthropicHeader({ label }: { label: string }) {
+  return (
+    <span data-anthropic-head className='inline-flex items-center'>
+      <AnthropicMark
+        className='hidden size-3 @3xl/plist:@max-5xl/plist:block'
+        aria-hidden='true'
+      />
+      <span className={ANTHROPIC_TEXT_CLS}>{label}</span>
+    </span>
+  )
+}
+
 const BAR_H = [5, 8, 11]
 
-function Latency({ proxy, local }: { proxy: VmProxySnap; local: boolean }) {
+export function Latency({
+  proxy,
+  local,
+}: {
+  proxy: VmProxySnap
+  local: boolean
+}) {
   const tone = proxyLatencyTone(proxy)
   const bars = proxySignalBars(proxy)
   const color =

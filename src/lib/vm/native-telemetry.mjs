@@ -12,6 +12,12 @@ import { runtimeFileOwner } from '../oauth/oauth-credentials.mjs'
 export const TELEMETRY_UPLOAD_INTERVAL_DEFAULT = 600
 export const TELEMETRY_UPLOAD_INTERVAL_MIN = 60
 export const TELEMETRY_UPLOAD_INTERVAL_MAX = 86_400
+const TELEMETRY_AUDIT_RETENTION_DAYS = [1, 7, 30]
+
+export function telemetryAuditRetentionDays(routing, projectRoot) {
+  const days = (routing ?? (projectRoot ? routingFor(projectRoot) : null))?.telemetry?.audit_retention_days
+  return TELEMETRY_AUDIT_RETENTION_DAYS.includes(days) ? days : 7
+}
 
 /** routing.telemetry.upload_interval_seconds, whole minutes within 1 min–24 h; otherwise the 10 min default. */
 export function telemetryUploadInterval(routing) {
@@ -22,15 +28,47 @@ export function telemetryUploadInterval(routing) {
   return TELEMETRY_UPLOAD_INTERVAL_DEFAULT
 }
 
+/** routing.telemetry.default_enabled. Only an explicit true opts new Claude VMs in. */
+export function telemetryDefaultEnabled(routing) {
+  return routing?.telemetry?.default_enabled === true
+}
+
+/** routing.telemetry.disable_nonessential_traffic. Default false (keep unset so /usage works). */
+export function telemetryDisableNonessentialTraffic(routing) {
+  return routing?.telemetry?.disable_nonessential_traffic === true
+}
+
 export function validateTelemetryRoutingPatch(body = {}) {
   if (!body || typeof body !== 'object' || body.telemetry == null) return []
   if (typeof body.telemetry !== 'object' || Array.isArray(body.telemetry)) return ['telemetry 必须是对象']
-  if (!Object.hasOwn(body.telemetry, 'upload_interval_seconds')) return []
-  const n = body.telemetry.upload_interval_seconds
-  if (!Number.isInteger(n) || n % 60 !== 0 || n < TELEMETRY_UPLOAD_INTERVAL_MIN || n > TELEMETRY_UPLOAD_INTERVAL_MAX) {
-    return ['telemetry.upload_interval_seconds 必须是 60–86400 之间、60 的整数倍']
+  const problems = []
+  if (
+    Object.hasOwn(body.telemetry, 'audit_retention_days') &&
+    !TELEMETRY_AUDIT_RETENTION_DAYS.includes(body.telemetry.audit_retention_days)
+  ) {
+    problems.push('telemetry.audit_retention_days 必须是 1、7 或 30')
   }
-  return []
+  if (Object.hasOwn(body.telemetry, 'default_enabled') && typeof body.telemetry.default_enabled !== 'boolean') {
+    problems.push('telemetry.default_enabled 必须是布尔值')
+  }
+  if (
+    Object.hasOwn(body.telemetry, 'disable_nonessential_traffic') &&
+    typeof body.telemetry.disable_nonessential_traffic !== 'boolean'
+  ) {
+    problems.push('telemetry.disable_nonessential_traffic 必须是布尔值')
+  }
+  if (Object.hasOwn(body.telemetry, 'upload_interval_seconds')) {
+    const n = body.telemetry.upload_interval_seconds
+    if (
+      !Number.isInteger(n) ||
+      n % 60 !== 0 ||
+      n < TELEMETRY_UPLOAD_INTERVAL_MIN ||
+      n > TELEMETRY_UPLOAD_INTERVAL_MAX
+    ) {
+      problems.push('telemetry.upload_interval_seconds 必须是 60–86400 之间、60 的整数倍')
+    }
+  }
+  return problems
 }
 
 function routingFor(projectRoot, routing) {

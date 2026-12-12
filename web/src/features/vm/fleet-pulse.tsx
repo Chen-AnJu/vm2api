@@ -2,7 +2,9 @@ import { useMemo } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { fmtNum, fmtUsd, usedPctOf } from '@/lib/format'
+import { windowProbed } from '@/lib/pool-quota'
 import { cn } from '@/lib/utils'
+import { isRestrictedSchedule } from '@/lib/vm-status'
 import { vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
 import {
   Tooltip,
@@ -11,6 +13,7 @@ import {
 } from '@/components/ui/tooltip'
 import {
   ZONES,
+  emptyZoneCounts,
   zoneOf,
   type VmZone,
   type VmZoneFilter,
@@ -28,6 +31,7 @@ const HEADROOM_BUCKETS: { label: string; color: string }[] = [
 type Pulse = {
   total: number
   counts: Record<VmZone, number>
+  restricted: number
   /** 有票槽位的 7d 余量，按 20% 一档分桶。 */
   headroom: number[]
   headroomMedian: number | null
@@ -43,13 +47,8 @@ type Pulse = {
 }
 
 function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
-  const counts: Record<VmZone, number> = {
-    pool: 0,
-    restricted: 0,
-    off: 0,
-    none: 0,
-    dead: 0,
-  }
+  const counts = emptyZoneCounts()
+  let restricted = 0
   const headroom = [0, 0, 0, 0, 0]
   const remains: number[] = []
   let todayCost = 0
@@ -63,7 +62,8 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
 
   for (const vm of vms) {
     counts[zoneOf(vm)] += 1
-    if (vm.has_token) {
+    if (isRestrictedSchedule(vm)) restricted += 1
+    if (vm.has_token && (!vm.gemini || windowProbed(vm, '7d'))) {
       const remain = Math.max(0, 100 - usedPctOf(vm, '7d'))
       remains.push(remain)
       headroom[Math.min(4, Math.floor(remain / 20))] += 1
@@ -95,6 +95,7 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
   return {
     total: vms.length,
     counts,
+    restricted,
     headroom,
     headroomMedian,
     todayCost,
@@ -121,9 +122,12 @@ function Cell({
 }) {
   return (
     <div
-      className={cn('flex min-w-0 flex-col gap-2.5 bg-card p-3.5', className)}
+      className={cn(
+        'flex min-w-0 flex-col gap-1.5 bg-card p-2.5 sm:gap-2.5 sm:p-3.5',
+        className
+      )}
     >
-      <div className='flex items-baseline justify-between gap-2'>
+      <div className='flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5'>
         <h3 className='text-[11.5px] font-medium tracking-wide text-muted-foreground'>
           {title}
         </h3>
@@ -166,7 +170,7 @@ export function FleetPulse({
   return (
     <div
       className={cn(
-        'grid gap-px overflow-hidden rounded-xl border bg-border/60 sm:grid-cols-2 xl:grid-cols-10',
+        'grid grid-cols-2 gap-px overflow-hidden rounded-xl border bg-border/60 xl:grid-cols-10',
         className
       )}
     >
@@ -200,7 +204,7 @@ export function FleetPulse({
                   aria-pressed={filter === z.key}
                   onClick={() => onFilter(filter === z.key ? 'all' : z.key)}
                   className={cn(
-                    "flex h-8 min-w-max items-center gap-1.5 overflow-hidden rounded-[7px] px-2.5 text-xs font-semibold whitespace-nowrap before:h-3.5 before:w-[3px] before:shrink-0 before:rounded-[2px] before:bg-[color:var(--zc)] before:content-[''] motion-safe:transition-[flex-grow,opacity] motion-safe:duration-500 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)]",
+                    "flex h-8 max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-[7px] px-2 text-xs font-semibold whitespace-nowrap before:h-3.5 before:w-[3px] before:shrink-0 before:rounded-[2px] before:bg-[color:var(--zc)] before:content-[''] motion-safe:transition-[flex-grow,opacity] motion-safe:duration-500 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)] sm:min-w-max sm:px-2.5",
                     'bg-[color:color-mix(in_oklch,var(--zc)_20%,var(--card))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--zc)_40%,transparent)]',
                     focused && filter !== z.key && 'opacity-35'
                   )}
@@ -213,8 +217,11 @@ export function FleetPulse({
                   }
                 >
                   <span className='tabular-nums'>{pulse.counts[z.key]}</span>
-                  <span className='font-medium text-muted-foreground'>
+                  <span className='min-w-0 truncate font-medium text-muted-foreground'>
                     {z.label}
+                    {z.key === 'available' && pulse.restricted > 0
+                      ? `（含受限 ${pulse.restricted}）`
+                      : ''}
                   </span>
                 </button>
               </TooltipTrigger>
@@ -225,7 +232,7 @@ export function FleetPulse({
       </Cell>
 
       <Cell
-        title='7d 余量分布'
+        title='7 天窗口余量'
         className='xl:col-span-2'
         meta={
           <span className='text-[13px] leading-none font-[590] tracking-[-0.01em] tabular-nums'>
@@ -282,15 +289,15 @@ export function FleetPulse({
       </Cell>
 
       <Cell
-        title='今日消耗'
+        title='今日消耗 · 北京时间'
         className='xl:col-span-2'
         meta={
           <span className='text-[11px] text-muted-foreground tabular-nums'>
-            7d {fmtUsd(pulse.weekCost, 2)}
+            7 天窗口 {fmtUsd(pulse.weekCost, 2)}
           </span>
         }
       >
-        <div className='text-[26px] leading-none font-[590] tracking-[-0.02em] tabular-nums'>
+        <div className='text-xl leading-none font-[590] tracking-[-0.02em] tabular-nums sm:text-[26px]'>
           {fmtUsd(pulse.todayCost, 2)}
         </div>
         <div className='flex flex-col gap-1'>
@@ -310,7 +317,7 @@ export function FleetPulse({
       </Cell>
 
       <Cell
-        title='7D 成败'
+        title='7 天窗口成败'
         className='sm:col-span-2 xl:col-span-2'
         meta={
           <span className='text-[11px] text-muted-foreground tabular-nums'>
@@ -320,7 +327,7 @@ export function FleetPulse({
       >
         <div
           className={cn(
-            'text-[26px] leading-none font-[590] tracking-[-0.02em] tabular-nums',
+            'text-xl leading-none font-[590] tracking-[-0.02em] tabular-nums sm:text-[26px]',
             weekRate == null
               ? 'text-muted-foreground'
               : weekRate >= 95

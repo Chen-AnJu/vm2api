@@ -10,6 +10,7 @@
  */
 
 import { GATE_OPEN, gateZone, quotaGateOf } from './quota-gate.mjs'
+import { isOfficialWindowLimited, listQuotaFromHeaders } from './quota-window.mjs'
 
 export const TIER_KEYS = ['default', 'pro', 'max']
 
@@ -128,16 +129,59 @@ function utilRatio(value) {
 }
 
 /** Draining or gated on 5h/7d (quota-gate.mjs): the account is at or near its line. */
-export function isNearLimit(acc, policy) {
+export function isNearLimit(acc, policy, { now = Date.now() } = {}) {
   const p = policy || resolveTierPolicy({}, accountTierKey(acc))
   const limit5 = Number(p.limit_5h ?? p.safety_ratio ?? 0.85)
   const limit7 = Number(p.limit_7d ?? p.weekly_safety_ratio ?? 0.8)
   const gate = quotaGateOf(p)
   const u = acc?.unified || {}
-  const w5 = u.official?.['5h'] || u['5h'] || {}
-  const w7 = u.official?.['7d'] || u['7d'] || {}
-  return (
-    gateZone(utilRatio(w5.utilization), limit5, gate) !== GATE_OPEN ||
-    gateZone(utilRatio(w7.utilization), limit7, gate) !== GATE_OPEN
+  const listed = listQuotaFromHeaders(u, { now })
+  const o5 = u.official?.['5h'] || u['5h'] || {}
+  const o7 = u.official?.['7d'] || u['7d'] || {}
+  const u5 = isOfficialWindowLimited(o5, { now })
+    ? 1
+    : listed.utilization_5h != null
+      ? listed.utilization_5h
+      : o5.utilization
+  const u7 = isOfficialWindowLimited(o7, { now })
+    ? 1
+    : listed.utilization_7d != null
+      ? listed.utilization_7d
+      : o7.utilization
+  return gateZone(utilRatio(u5), limit5, gate) !== GATE_OPEN || gateZone(utilRatio(u7), limit7, gate) !== GATE_OPEN
+}
+
+/** Sync non-overridden slot concurrency and RPM to the resolved tier defaults when they drift. */
+export function syncTierConcurrencyIfInherited({
+  vm,
+  vmId,
+  tier,
+  routingConfig = {},
+  accountQuota = null,
+  applyVmConcurrency,
+  applyVmRpm,
+} = {}) {
+  if (!vm || (typeof applyVmConcurrency !== 'function' && typeof applyVmRpm !== 'function')) return false
+  if (tier !== 'pro' && tier !== 'max' && tier !== 'default') return false
+  const tiers = normalizeTiers(
+    routingConfig?.tiers ?? accountQuota?.tiers,
+    routingConfig?.quota ?? accountQuota?.config,
+    routingConfig?.concurrency ?? accountQuota?.concurrency,
   )
+  let changed = false
+  if (!vm.policy?.concurrencyOverride && typeof applyVmConcurrency === 'function') {
+    const next = Number(tiers[tier]?.max_concurrency ?? 2)
+    if (Number(vm.policy?.maxConcurrency) !== next) {
+      applyVmConcurrency(vmId, next, { override: false })
+      changed = true
+    }
+  }
+  if (!vm.policy?.rpmOverride && typeof applyVmRpm === 'function') {
+    const nextRpm = Number(tiers[tier]?.max_rpm ?? 0)
+    if (Number(vm.policy?.maxRpm ?? 0) !== nextRpm) {
+      applyVmRpm(vmId, nextRpm, { override: false })
+      changed = true
+    }
+  }
+  return changed
 }

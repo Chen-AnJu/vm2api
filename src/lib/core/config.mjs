@@ -2,7 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { hashKey } from './security.mjs'
-import { atomicWriteJson } from '../vm/vm-file.mjs'
 import { loadDistillRules } from './distill-detect.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -12,6 +11,15 @@ const PROJECT = path.resolve(process.env.KIN_PROJECT_ROOT || path.resolve(ROOT, 
 
 const STREAM_IDLE_TIMEOUT_MIN_MS = 30_000
 const STREAM_IDLE_TIMEOUT_MAX_MS = 3_600_000
+
+export const MAX_ACCOUNTS_PER_REQUEST = 3
+
+/** Panel routing owns the request cap; legacy unlimited values keep the ceiling. */
+export function maxAccountsPerRequest(failover = {}) {
+  const cap = Number(failover?.max_accounts_per_request)
+  if (!Number.isSafeInteger(cap) || cap <= 0) return MAX_ACCOUNTS_PER_REQUEST
+  return Math.min(cap, MAX_ACCOUNTS_PER_REQUEST)
+}
 
 /**
  * Max silence on an upstream stream, shared by the gateway and the slot kernel.
@@ -129,10 +137,28 @@ export function resolvePublicHost(env = process.env) {
 }
 
 /**
+ * Outer endpoint of the Rust `kin-gateway` that hosts this process (`KIN_GATEWAY_EMBEDDED=1`).
+ * The supervisor injects `KIN_GATEWAY_LISTEN_HOST` / `KIN_GATEWAY_LISTEN_PORT`; this process
+ * itself listens on the internal `PORT` (e.g. 8788) behind it. Not embedded, or no valid
+ * port injected → null (callers keep using their own `PORT`).
+ */
+export function embeddedGatewayEndpoint(env = process.env) {
+  if (String(env?.KIN_GATEWAY_EMBEDDED || '').trim() !== '1') return null
+  const raw = String(env?.KIN_GATEWAY_LISTEN_PORT ?? '').trim()
+  const port = Number(raw)
+  if (raw === '' || !Number.isInteger(port) || port < 1 || port > 65535) return null
+  return { host: String(env?.KIN_GATEWAY_LISTEN_HOST ?? '').trim(), port }
+}
+
+/**
  * Client-facing base URL for /health, /v1/meta, and panel snapshots.
  * PUBLIC_BASE_URL wins; else build from PUBLIC_HOST. Unconfigured → null.
+ * Behind an embedded Rust gateway the advertised port is the gateway's, not the internal `PORT`.
  */
-export function resolvePublicBaseUrl(env = process.env, port = Number(env.PORT || 8787)) {
+export function resolvePublicBaseUrl(
+  env = process.env,
+  port = embeddedGatewayEndpoint(env)?.port ?? Number(env.PORT || 8787),
+) {
   const explicit = trimPublicBaseUrl(env.PUBLIC_BASE_URL)
   if (explicit) return explicit
 
@@ -198,6 +224,12 @@ function snapshotVm(vm, project) {
   }
 }
 
+function parseNonNegativeEnv(raw, fallback) {
+  if (raw == null || String(raw).trim() === '') return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
+
 export function loadConfig() {
   const keyFile = path.join(ROOT, 'config', 'test.key')
   const apiKey =
@@ -211,7 +243,7 @@ export function loadConfig() {
   const port = Number(process.env.PORT || 8787)
   const host = process.env.HOST || '0.0.0.0'
   const publicHost = resolvePublicHost(process.env)
-  const base_url = resolvePublicBaseUrl(process.env, port)
+  const base_url = resolvePublicBaseUrl(process.env)
 
   const cfg = {
     port,
@@ -232,14 +264,15 @@ export function loadConfig() {
     distill: loadDistillRules(path.join(ROOT, 'config', 'distill-rules.json')),
     limits: {
       max_body_bytes: Number(process.env.KIN_MAX_BODY || 128 * 1024 * 1024),
-      // First-byte wait for worker HTTP headers. Matches sub2api
-      // gateway.response_header_timeout (600s). Idle is stream_idle_timeout_ms.
+      // Wait for the worker's HTTP response headers (default 600s).
+      // stream_idle_timeout_ms limits idle time during streaming separately.
       upstream_timeout_ms: Number(process.env.KIN_UPSTREAM_TIMEOUT || 600000),
       stream_idle_timeout_ms: streamIdleTimeoutMs(),
       stream_keepalive_ms: Number(process.env.KIN_STREAM_KEEPALIVE || 10000),
       queue_keepalive_delay_ms: queueKeepaliveDelayMs(null),
-      rate_capacity: Number(process.env.KIN_RATE_CAP || 60),
-      rate_refill: Number(process.env.KIN_RATE_REFILL || 1),
+      rate_capacity: parseNonNegativeEnv(process.env.KIN_RATE_CAP, 60),
+      rate_refill: parseNonNegativeEnv(process.env.KIN_RATE_REFILL, 1),
+      rate_capacity_explicit: process.env.KIN_RATE_CAP != null && String(process.env.KIN_RATE_CAP).trim() !== '',
     },
     // Admin/status snapshot of the *active* VM only.
     // Inference must use buildExecutionContext() — never this object.
@@ -264,7 +297,7 @@ function loadInterceptRules(file) {
   }
 }
 
-export function hydrateVmCfg(cfg, vm, projectRoot = cfg.paths?.project) {
+function hydrateVmCfg(cfg, vm, projectRoot = cfg.paths?.project) {
   if (!cfg) return cfg
   const root = projectRoot || path.dirname(path.dirname(cfg.vm?.path || '')) || ''
   cfg.vm = snapshotVm(vm, root)
@@ -274,15 +307,4 @@ export function hydrateVmCfg(cfg, vm, projectRoot = cfg.paths?.project) {
 export function reloadActiveVm(cfg) {
   const project = cfg.paths.project
   return hydrateVmCfg(cfg, readActiveVmRecord(project), project)
-}
-
-export function saveVmPatch(vmPath, patch) {
-  const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  Object.assign(vm, patch)
-  if (patch.claude_code_version) {
-    vm.claude_code_version = patch.claude_code_version
-    vm.claude_code_updated_at = new Date().toISOString()
-  }
-  atomicWriteJson(vmPath, vm, { mode: 0o600 })
-  return vm
 }

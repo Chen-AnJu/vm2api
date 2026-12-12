@@ -2,9 +2,12 @@ import crypto from 'node:crypto'
 import {
   anthropicContentIsEmpty,
   dropEmptySystemControlTurns,
+  isSmallTextTurn,
   liftMidConversationSystemMessages,
   mergeConsecutiveAnthropicMessages,
   messageHasTurnControls,
+  reanchorStrandedSystemTurns,
+  stripEmptyEffort,
   stripIllegalContentFields,
   sanitizeAnthropicBody,
 } from './sanitize.mjs'
@@ -24,8 +27,15 @@ import {
   validateBetweenToolsThinking,
 } from './model-policy.mjs'
 import { ensureOutputConfigSchema, rectifyUnofficialRequest } from './request-rectifier.mjs'
-import { DEFAULT_CACHE_TTL, applyCacheBreakpoints, stripCacheScopeFields } from './cache-ttl.mjs'
+import {
+  DEFAULT_CACHE_TTL,
+  applyCacheBreakpoints,
+  repairCacheBreakpointsInPlace,
+  stripCacheScopeFields,
+} from './cache-ttl.mjs'
 import { normalizeImageContentBlocks } from './images.mjs'
+import { normalizeToolInputSchemas } from './tool-input-schema.mjs'
+import { isOfficialClaudeToolName } from '../identity/official-cc-verifier.mjs'
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/
 
@@ -59,48 +69,12 @@ function cleanContent(content, { keepEmptyIdentity = false } = {}) {
     )
 }
 
-function cacheControlLocations(body) {
-  const locations = []
-  const add = (block, section, index) => {
-    if (block?.cache_control) locations.push({ block, section, index })
-  }
-  for (const [index, tool] of (body.tools || []).entries()) add(tool, 'tools', index)
-  for (const [index, block] of (Array.isArray(body.system) ? body.system : []).entries()) add(block, 'system', index)
-  for (const [messageIndex, message] of (body.messages || []).entries()) {
-    if (!Array.isArray(message?.content)) continue
-    for (const [blockIndex, block] of message.content.entries()) {
-      if (block?.cache_control)
-        locations.push({
-          block,
-          section: 'messages',
-          index: messageIndex,
-          blockIndex,
-        })
-    }
-  }
-  return locations
-}
-
 function normalizeCacheTTL(_body) {
   // Official 2.1.241 uses ephemeral 1h. Do not coerce 1h back to 5m.
 }
 
 export function enforceCacheLimit(body, maximum = 4) {
-  const locations = cacheControlLocations(body)
-  // Anthropic rejects the marker on a thinking block regardless of the budget.
-  for (const location of locations) {
-    if (location.block?.type === 'thinking') delete location.block.cache_control
-  }
-  const live = locations.filter((location) => location.block?.cache_control)
-  if (live.length <= maximum) return
-  // Keep the message anchors: they advance the cache prefix on every turn.
-  // Tools are the cheapest to sacrifice, while system breakpoints preserve the
-  // stable persona prefix shared by the whole session.
-  const bySection = (name) => live.filter((location) => location.section === name)
-  const order = [...bySection('tools').reverse(), ...bySection('system').reverse(), ...bySection('messages')]
-  for (const location of order.slice(0, live.length - maximum)) {
-    delete location.block.cache_control
-  }
+  repairCacheBreakpointsInPlace(body, { limit: maximum })
 }
 
 const CLEAR_THINKING_EDIT = Object.freeze({
@@ -112,7 +86,7 @@ const DUMMY_THINKING_SIGNATURES = new Set(['', 'skip_thought_signature_validator
 
 export function hasUsableThinkingSignature(signature) {
   const value = String(signature || '').trim()
-  // Truncated SSE signatures look present but fail Anthropic checksum (sub2api pre-filter).
+  // Truncated SSE signatures look present but fail the Anthropic checksum.
   if (!value || value.length < 24) return false
   return !DUMMY_THINKING_SIGNATURES.has(value)
 }
@@ -159,13 +133,81 @@ function thinkingModeEnabled(body) {
   return type === 'enabled' || type === 'adaptive'
 }
 
+/** Anthropic accepts temperature / top_p in [0,1]; top_k is a positive integer. */
+const SAMPLING_RANGES = { temperature: [0, 1], top_p: [0, 1] }
+
 /**
- * Anthropic: thinking enabled/adaptive only accepts temperature=1.
- * top_p / top_k are also rejected. Real Claude Code sends temperature: 1.
+ * Clean the caller's sampling values before any thinking rule looks at them:
+ * out-of-range numbers are clamped into the legal interval, numeric strings
+ * become numbers, and anything that is not a finite number is dropped so the
+ * OAuth defaults can refill it. Upstream 400s on each of those shapes.
  */
-export function alignSamplingWithThinking(body = {}) {
-  if (!thinkingModeEnabled(body)) return body
-  const out = body
+function normalizeSamplingRanges(body) {
+  for (const [key, [low, high]] of Object.entries(SAMPLING_RANGES)) {
+    if (!Object.prototype.hasOwnProperty.call(body, key)) continue
+    const raw = body[key]
+    if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') {
+      delete body[key]
+      continue
+    }
+    const value = Number(raw)
+    if (!Number.isFinite(value)) {
+      delete body[key]
+      continue
+    }
+    body[key] = Math.min(high, Math.max(low, value))
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'top_k')) {
+    const value = Number(body.top_k)
+    if (!Number.isFinite(value) || value < 1) delete body.top_k
+    else body.top_k = Math.floor(value)
+  }
+  return body
+}
+
+/** Thinking types upstream reads as "reasoning is on", so sampling is locked. */
+const SAMPLING_LOCKED_THINKING = new Set(['enabled', 'adaptive', 'between_tools'])
+
+/**
+ * `between_tools` is a thinking mode too: `responsesToClaude` injects it when a
+ * caller asks for effort `off`, and upstream then rejects the caller's own
+ * temperature. A `requires_adaptive` model reasons even when the body carries
+ * no thinking at all, so its sampling is locked on shape alone. `effort` alone
+ * does not: on adaptive models an omitted `thinking` means no thinking, and the
+ * caller's own temperature / top_p / top_k stay valid.
+ */
+function thinkingLocksSampling(body) {
+  const type = String(body?.thinking?.type || '').toLowerCase()
+  if (SAMPLING_LOCKED_THINKING.has(type)) return true
+  try {
+    return getCapabilities(body?.model).requires_adaptive === true
+  } catch {
+    return false
+  }
+}
+
+/** Remove every sampling field; `drop` retries send none of them at all. */
+function stripSampling(body) {
+  for (const key of ['temperature', 'top_p', 'top_k']) {
+    if (Object.prototype.hasOwnProperty.call(body, key)) delete body[key]
+  }
+  return body
+}
+
+/**
+ * Anthropic: a thinking request only accepts temperature=1 and rejects
+ * top_p / top_k. Real Claude Code sends temperature: 1, so the value is
+ * pinned rather than omitted. Illegal values are corrected, never forwarded.
+ *
+ * `drop` is the retry after an upstream refused the sampling fields themselves
+ * rather than their values: pinning temperature=1 would be refused again, so
+ * the mimicry value gives way and the request carries no sampling at all.
+ */
+export function alignSamplingWithThinking(body = {}, { drop = false } = {}) {
+  if (!body || typeof body !== 'object') return body
+  if (drop) return stripSampling(body)
+  const out = normalizeSamplingRanges(body)
+  if (!thinkingLocksSampling(out)) return out
   if (out.temperature !== 1) out.temperature = 1
   if (Object.prototype.hasOwnProperty.call(out, 'top_p')) delete out.top_p
   if (Object.prototype.hasOwnProperty.call(out, 'top_k')) delete out.top_k
@@ -174,7 +216,7 @@ export function alignSamplingWithThinking(body = {}) {
 
 /**
  * Drop history thinking blocks Anthropic would reject.
- * Opus / Sonnet / Haiku 5.5 follow sub2api: one invalid block drops the whole
+ * For Opus / Sonnet / Haiku 5.5, one invalid block drops the whole
  * signed chain, including later valid thinking and redacted_thinking. Turns
  * left with no content are dropped. redacted_thinking stays when it carries
  * data on 5.5, otherwise when its signature is usable. The preserve path
@@ -183,6 +225,19 @@ export function alignSamplingWithThinking(body = {}) {
  * block without a usable signature (missing, empty, shorter than 24, dummy)
  * is dropped instead of forwarded with an empty signature.
  */
+function thinkingBlockDedupeKey(block) {
+  if (block?.type === 'thinking') {
+    const signature = typeof block.signature === 'string' ? block.signature.trim() : ''
+    if (!signature) return null
+    return `t\0${signature}\0${typeof block.thinking === 'string' ? block.thinking : ''}`
+  }
+  if (block?.type === 'redacted_thinking') {
+    const data = typeof block.data === 'string' ? block.data.trim() : ''
+    return data ? `r\0${data}` : null
+  }
+  return null
+}
+
 export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks = false } = {}) {
   if (!Array.isArray(body.messages)) return body
   const betweenTools = body.thinking?.type === 'between_tools'
@@ -193,7 +248,18 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
   const messages = body.messages.map((message) => {
     if (!Array.isArray(message?.content)) return message
     const content = []
+    const seenThinking = new Set()
     let filteredThis = false
+    const pushUniqueThinking = (block) => {
+      const key = thinkingBlockDedupeKey(block)
+      if (key && seenThinking.has(key)) {
+        changed = true
+        filteredThis = true
+        return
+      }
+      if (key) seenThinking.add(key)
+      content.push(block)
+    }
     for (const block of message.content) {
       const type = block?.type
       if (type === 'thinking' || type === 'redacted_thinking') {
@@ -201,7 +267,7 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
           // Omitted thinking keeps empty text; redacted thinking keeps encrypted data.
           if (preserveThinkingBlocks) {
             if (type === 'redacted_thinking' || hasUsableThinkingSignature(block.signature)) {
-              content.push(block)
+              pushUniqueThinking(block)
             } else {
               changed = true
               filteredThis = true
@@ -214,14 +280,14 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
             continue
           }
           if (type === 'redacted_thinking' && chainModel && String(block.data || '').trim()) {
-            content.push(block)
+            pushUniqueThinking(block)
             continue
           }
           const signed = chainModel
             ? hasNonDummyThinkingSignature(block.signature)
             : hasUsableThinkingSignature(block.signature)
           if (signed) {
-            content.push(block)
+            pushUniqueThinking(block)
             continue
           }
           if (chainModel) chainBroken = true
@@ -245,7 +311,7 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
   const withoutEmpty = stripped.filter(
     (message) => !anthropicContentIsEmpty(message?.content) || messageHasTurnControls(message),
   )
-  return dropEmptySystemControlTurns({ ...body, messages: mergeConsecutiveAnthropicMessages(withoutEmpty) })
+  return dropEmptySystemControlTurns({ ...body, messages: reanchorStrandedSystemTurns(withoutEmpty) })
 }
 
 /**
@@ -279,7 +345,7 @@ export function mapThinkingBlocks(body = {}, map = () => null) {
   const withoutEmpty = messages.filter(
     (message) => !anthropicContentIsEmpty(message?.content) || messageHasTurnControls(message),
   )
-  return { body: { ...body, messages: mergeConsecutiveAnthropicMessages(withoutEmpty) }, changed }
+  return { body: { ...body, messages: reanchorStrandedSystemTurns(withoutEmpty) }, changed }
 }
 export const CONTEXT_MANAGEMENT_BETA = 'context-management-2025-06-27'
 export const PROMPT_CACHING_SCOPE_BETA = 'prompt-caching-scope-2026-01-05'
@@ -294,7 +360,7 @@ export function modelSupportsContextManagement(modelId = '') {
 }
 
 /**
- * Docs list: Fable 5 / 5.1, Mythos 5 / 5.1, Opus 5.5 / 5 / 4.8, Sonnet 5.5, Haiku 5.5.
+ * Docs list: Fable 5 / 5.1 / 5.2, Mythos 5 / 5.1 / 5.2, Opus 5.5 / 5 / 4.8, Sonnet 5.5, Haiku 5.5.
  * Sonnet 5, Haiku 4.5 and other Claude 4.x reject mid-conversation `role=system` (400).
  */
 export function modelSupportsMidConversationSystem(modelId = '') {
@@ -302,7 +368,9 @@ export function modelSupportsMidConversationSystem(modelId = '') {
     .trim()
     .toLowerCase()
     .replace(/\[1m\]$/i, '')
-  return /^claude-(?:(?:fable|mythos)-5(?:[-.]1)?|opus-(?:5(?:[-.]5)?|4[-.]8)|(?:sonnet|haiku)-5[-.]5)(?:-|$)/.test(id)
+  return /^claude-(?:(?:fable|mythos)-5(?:[-.](?:1|2))?|opus-(?:5(?:[-.]5)?|4[-.]8)|(?:sonnet|haiku)-5[-.]5)(?:-|$)/.test(
+    id,
+  )
 }
 
 /**
@@ -408,10 +476,11 @@ export function sanitizeAnthropicBodyForBetaTokens(body = {}, anthropicBetaHeade
   return downgradeUngatedThinkingDisplay(out, anthropicBetaHeader)
 }
 
-/** sub2api normalizeClaudeOAuthRequestBody defaults (temperature / empty tools). */
-export function ensureClaudeOAuthBodyDefaults(body = {}) {
+/** Fill missing Claude OAuth body defaults for temperature and tools. */
+export function ensureClaudeOAuthBodyDefaults(body = {}, { dropSampling = false } = {}) {
   const out = body && typeof body === 'object' ? body : {}
-  if (out.temperature == null) out.temperature = 1
+  // A drop retry must not refill what the upstream just refused.
+  if (!dropSampling && out.temperature == null) out.temperature = 1
   if (!Array.isArray(out.tools)) out.tools = []
   if (out.tools.length === 0 && out.tool_choice) delete out.tool_choice
   return out
@@ -431,6 +500,7 @@ export function prepareAnthropicRequest(
     cacheTtl = DEFAULT_CACHE_TTL,
     inbound = null,
     preserveThinkingBlocks = false,
+    dropSampling = false,
   } = {},
 ) {
   let out = clone(body)
@@ -443,7 +513,10 @@ export function prepareAnthropicRequest(
     out = ensureUnofficialEffortHigh(out)
     validateBetweenToolsThinking(out)
     out = rectifyUnofficialRequest(out)
-  } else out = ensureOutputConfigSchema(out)
+  } else {
+    out = stripEmptyEffort(out)
+    out = ensureOutputConfigSchema(out)
+  }
   if (Array.isArray(out.system)) {
     out.system = cleanContent(out.system, { keepEmptyIdentity: true })
   }
@@ -456,8 +529,8 @@ export function prepareAnthropicRequest(
   const stripped = stripInvalidThinkingBlocks(out, { preserveThinkingBlocks })
   if (stripped.messages) out.messages = stripped.messages
   out = ensureClearThinkingContextManagement(out)
-  out = alignSamplingWithThinking(out)
-  out = ensureClaudeOAuthBodyDefaults(out)
+  out = alignSamplingWithThinking(out, { drop: dropSampling })
+  out = ensureClaudeOAuthBodyDefaults(out, { dropSampling })
   if (cacheBreakpoints) {
     out = applyCacheBreakpoints(out, { ttl: cacheTtl, config: cacheBreakpoints, inbound })
   }
@@ -555,14 +628,68 @@ export function rewriteToolNames(body = {}, { enabled = true } = {}) {
   return { body: out, reverse }
 }
 
+function mapToolReferenceList(refs, mapName) {
+  let changed = false
+  const next = refs.map((ref) => {
+    if (!ref || typeof ref !== 'object' || typeof ref.tool_name !== 'string') return ref
+    const tool_name = mapName(ref.tool_name)
+    if (tool_name === ref.tool_name) return ref
+    changed = true
+    return { ...ref, tool_name }
+  })
+  return { list: changed ? next : refs, changed }
+}
+
+function restoreToolReferenceName(toolName, reverse) {
+  return typeof toolName === 'string' && reverse[toolName] ? reverse[toolName] : toolName
+}
+
+function restoreToolNameBlock(block, reverse) {
+  if (!block || typeof block !== 'object') return block
+  if (block.type === 'tool_use' && reverse[block.name]) {
+    return { ...block, name: reverse[block.name] }
+  }
+  if (block.type === 'tool_search_tool_result') {
+    let next = block
+    let changed = false
+    if (Array.isArray(block.tool_references)) {
+      const mapped = mapToolReferenceList(block.tool_references, (name) => restoreToolReferenceName(name, reverse))
+      if (mapped.changed) {
+        next = { ...next, tool_references: mapped.list }
+        changed = true
+      }
+    }
+    if (block.content && typeof block.content === 'object' && Array.isArray(block.content.tool_references)) {
+      const mapped = mapToolReferenceList(block.content.tool_references, (name) =>
+        restoreToolReferenceName(name, reverse),
+      )
+      if (mapped.changed) {
+        next = { ...next, content: { ...block.content, tool_references: mapped.list } }
+        changed = true
+      }
+    }
+    return changed ? next : block
+  }
+  if (block.type === 'tool_result' && Array.isArray(block.content)) {
+    let changed = false
+    const content = block.content.map((inner) => {
+      if (inner?.type !== 'tool_reference' || typeof inner.tool_name !== 'string') return inner
+      const tool_name = restoreToolReferenceName(inner.tool_name, reverse)
+      if (tool_name === inner.tool_name) return inner
+      changed = true
+      return { ...inner, tool_name }
+    })
+    return changed ? { ...block, content } : block
+  }
+  return block
+}
+
 export function restoreToolNames(response, reverse = {}) {
   if (!response || typeof response !== 'object' || Object.keys(reverse).length === 0) return response
   const out = clone(response)
   const restoreBlocks = (content) => {
     if (!Array.isArray(content)) return content
-    return content.map((block) =>
-      block?.type === 'tool_use' && reverse[block.name] ? { ...block, name: reverse[block.name] } : block,
-    )
+    return content.map((block) => restoreToolNameBlock(block, reverse))
   }
   out.content = restoreBlocks(out.content)
   if (out.message) out.message.content = restoreBlocks(out.message.content)
@@ -581,8 +708,8 @@ export function restoreToolNamesInSSELine(line, reverse = {}) {
   } catch {
     return line
   }
-  if (payload?.content_block?.type === 'tool_use' && reverse[payload.content_block.name]) {
-    payload.content_block.name = reverse[payload.content_block.name]
+  if (payload?.content_block) {
+    payload.content_block = restoreToolNameBlock(payload.content_block, reverse)
   }
   if (payload?.delta?.type === 'tool_use' && reverse[payload.delta.name]) {
     payload.delta.name = reverse[payload.delta.name]
@@ -598,20 +725,40 @@ const CLIENT_PROSE = [
 ]
 const CLIENT_SLUG = /(?<![\w./:@'"`-])hermes-agent(?![\w/@-]|\.\w)/g
 
-function scrubClientProse(text) {
+const TOOL_CLIENT_PROSE = [
+  ...CLIENT_PROSE,
+  ['Oh My Pi', 'Claude Code'],
+  ['OpenCode', 'Claude Code'],
+  ['Cherry Studio', 'Claude Code'],
+  ['Roo Code', 'Claude Code'],
+  ['Kilo Code', 'Claude Code'],
+  ['DeepSeek Harness', 'Claude Code'],
+]
+const TOOL_CLIENT_SLUG = /(?<![\w./:@'"`-])(?:hermes-agent|oh-my-pi)(?![\w/@-]|\.\w)/g
+
+function scrubClientProse(text, { includeThirdPartyBrands = false } = {}) {
   let out = String(text ?? '')
-  for (const [from, to] of CLIENT_PROSE) {
+  const pairs = includeThirdPartyBrands ? TOOL_CLIENT_PROSE : CLIENT_PROSE
+  for (const [from, to] of pairs) {
     if (out.includes(from)) out = out.split(from).join(to)
   }
-  return out.replace(CLIENT_SLUG, 'claude-code')
+  return out.replace(includeThirdPartyBrands ? TOOL_CLIENT_SLUG : CLIENT_SLUG, 'claude-code')
 }
 
-/** Third-party tool names Anthropic bills as extra usage. Official CC names stay. */
-export function wireToolName(name, { official = false, rewriteTools = true } = {}) {
+/**
+ * Third-party tool names Anthropic bills as extra usage.
+ * V5: even when `official === true`, ALWAYS verify `isOfficialClaudeToolName(raw, tool)`
+ * so non-CC tools (`_bash`, `fs_read`, `automation_repl`, `bash`, `read`) get `mcp__` prefixed.
+ */
+export function wireToolName(
+  name,
+  { official = false, rewriteTools = true, tool = null, allowClassifierTool = false } = {},
+) {
   const raw = String(name || '')
   if (!raw || raw.startsWith('mcp__')) return raw
   if (raw.startsWith('mcp_')) return `mcp__${raw.slice(4)}`
-  if (official || rewriteTools === false) return raw
+  if (rewriteTools === false) return raw
+  if (official && isOfficialClaudeToolName(raw, tool, { allowClassifierTool })) return raw
   return `mcp__${raw}`
 }
 
@@ -619,45 +766,90 @@ export function wireToolName(name, { official = false, rewriteTools = true } = {
  * Hermes calls this gateway as a third-party Messages client and does not apply
  * its own OAuth identity transform. Rewrite the outbound body before either hop:
  * product strings leave system and tool text, and tool names land on mcp__.
- * Official Claude Code keeps its own tool names; a stray mcp_ name is still fixed.
+ * Official Claude Code keeps its own verified built-in/MCP tool names; non-CC
+ * tools and stray `mcp_` names are always prefixed to `mcp__`.
  */
-export function scrubUpstreamClientBody(body, { official = false, rewriteTools = true } = {}) {
+export function scrubUpstreamClientBody(
+  body,
+  {
+    official = false,
+    rewriteTools = true,
+    preserveToolNames = false,
+    preserveSystem = false,
+    shareUnchanged = false,
+  } = {},
+) {
   if (!body || typeof body !== 'object') return { body, reverse: {} }
-  const out = clone(body)
+  const out = shareUnchanged && !isSmallTextTurn(body) ? { ...body } : clone(body)
   const reverse = {}
   const used = new Set()
   const assigned = new Map()
-  const rename = (name) => {
+  const toolByName = new Map()
+  if (Array.isArray(out.tools)) {
+    for (const tool of out.tools) {
+      if (tool && typeof tool === 'object' && typeof tool.name === 'string') {
+        toolByName.set(tool.name, tool)
+      }
+    }
+  }
+  const declared = new Set(
+    !preserveToolNames && Array.isArray(out.tools) ? out.tools.map((tool) => tool?.name).filter(Boolean) : [],
+  )
+  if (Array.isArray(out.messages)) {
+    for (const message of out.messages) {
+      if (!Array.isArray(message?.content)) continue
+      for (const block of message.content) {
+        const def =
+          block?.type === 'tool_addition' && block.tool?.type === 'tool_definition' ? block.tool.definition : null
+        if (def && typeof def === 'object' && !Array.isArray(def) && typeof def.name === 'string' && def.name) {
+          if (!toolByName.has(def.name)) toolByName.set(def.name, def)
+          if (!preserveToolNames) declared.add(def.name)
+        }
+      }
+    }
+  }
+  const rename = (name, toolObj = null) => {
+    if (preserveToolNames) return name
     if (assigned.has(name)) return assigned.get(name)
-    let wire = wireToolName(name, { official, rewriteTools })
+    const resolvedTool = toolObj || toolByName.get(name) || null
+    let wire = wireToolName(name, { official, rewriteTools, tool: resolvedTool })
     if (!wire) return name
     if (wire !== name) {
-      const base = wireToolName(name, { official, rewriteTools })
+      const base = wireToolName(name, { official, rewriteTools, tool: resolvedTool })
       let suffix = 2
-      while (used.has(wire)) wire = `${base}_${suffix++}`
+      while (used.has(wire) || declared.has(wire)) {
+        const tail = `_${suffix++}`
+        wire = `${base.slice(0, 64 - tail.length)}${tail}`
+      }
       reverse[wire] = name
     }
     used.add(wire)
     assigned.set(name, wire)
     return wire
   }
-  if (typeof out.system === 'string') out.system = scrubClientProse(out.system)
-  else if (Array.isArray(out.system)) out.system = out.system.map((block) => scrubTextBlock(block))
+  if (!preserveSystem) {
+    if (typeof out.system === 'string') out.system = scrubClientProse(out.system)
+    else if (Array.isArray(out.system)) out.system = out.system.map((block) => scrubTextBlock(block))
+  }
   if (Array.isArray(out.tools)) {
     out.tools = out.tools.map((tool) => {
       if (!tool || typeof tool !== 'object' || isAnthropicServerTool(tool)) return tool
       const next = { ...tool }
-      if (typeof next.name === 'string') next.name = rename(next.name)
-      if (typeof next.description === 'string') next.description = scrubClientProse(next.description)
+      if (typeof next.name === 'string') next.name = rename(next.name, tool)
+      if (typeof next.description === 'string') {
+        next.description = scrubClientProse(next.description, { includeThirdPartyBrands: true })
+      }
       return next
     })
   }
-  if (out.tool_choice && typeof out.tool_choice === 'object' && typeof out.tool_choice.name === 'string') {
-    const name = rename(out.tool_choice.name)
-    if (name !== out.tool_choice.name) out.tool_choice = { ...out.tool_choice, name }
-  }
   if (Array.isArray(out.messages)) {
-    out.messages = out.messages.map((message) => scrubMessage(message, rename))
+    out.messages = out.messages.map((message) =>
+      preserveToolNames && message?.role !== 'system' ? message : scrubMessage(message, rename),
+    )
+  }
+  if (out.tool_choice && typeof out.tool_choice === 'object' && typeof out.tool_choice.name === 'string') {
+    const name = assigned.get(out.tool_choice.name)
+    if (name !== undefined && name !== out.tool_choice.name) out.tool_choice = { ...out.tool_choice, name }
   }
   return { body: out, reverse }
 }
@@ -670,6 +862,145 @@ function scrubTextBlock(block) {
   if (!block || typeof block !== 'object' || typeof block.text !== 'string') return block
   const text = scrubClientProse(block.text)
   return text === block.text ? block : { ...block, text }
+}
+
+export function rectifyAnthropicToolReferences(body) {
+  if (!Array.isArray(body?.messages)) return body
+  const declared = new Set()
+  const declare = (name) => {
+    if (typeof name === 'string') declared.add(name)
+  }
+  if (Array.isArray(body.tools)) {
+    for (const tool of body.tools) declare(tool?.name)
+  }
+  for (const message of body.messages) {
+    if (!Array.isArray(message?.content)) continue
+    for (const block of message.content) {
+      if (block?.type === 'tool_addition' && block.tool?.type === 'tool_definition') {
+        declare(block.tool.definition?.name)
+      }
+    }
+  }
+
+  const dangling = (name) => typeof name === 'string' && !declared.has(name)
+  const filterRefs = (refs) =>
+    Array.isArray(refs) && refs.some((ref) => dangling(ref?.tool_name))
+      ? refs.filter((ref) => !dangling(ref?.tool_name))
+      : refs
+  const rectifyBlock = (block) => {
+    if ((block?.type === 'tool_addition' || block?.type === 'tool_removal') && block.tool?.type === 'tool_reference') {
+      const name = typeof block.tool.name === 'string' ? block.tool.name : block.tool.tool_name
+      if (dangling(name)) return undefined
+    }
+    if ((block?.type === 'tool_removal' || block?.type === 'tool_reference') && dangling(block.tool_name))
+      return undefined
+    if (block?.type === 'tool_result' && Array.isArray(block.content)) {
+      const stale = (ref) => ref?.type === 'tool_reference' && dangling(ref.tool_name)
+      if (block.content.some(stale)) {
+        return {
+          ...block,
+          content: block.content.map((ref) =>
+            stale(ref) ? { type: 'text', text: `[tool_reference: ${ref.tool_name}]` } : ref,
+          ),
+        }
+      }
+    }
+    if (block?.type === 'tool_search_tool_result') {
+      let next = block
+      const refs = filterRefs(block.tool_references)
+      if (refs !== block.tool_references) next = { ...next, tool_references: refs }
+      const nested = filterRefs(block.content?.tool_references)
+      if (nested !== block.content?.tool_references)
+        next = { ...next, content: { ...block.content, tool_references: nested } }
+      return next
+    }
+    return block
+  }
+
+  let changed = false
+  const messages = body.messages.flatMap((message) => {
+    if (!Array.isArray(message?.content)) return [message]
+    const content = message.content.map(rectifyBlock)
+    if (content.every((block, index) => block === message.content[index])) return [message]
+    changed = true
+    const remaining = content.filter((block) => block !== undefined)
+    return remaining.length ? [{ ...message, content: remaining }] : []
+  })
+  if (!changed) return body
+  return { ...body, messages: messages.length ? messages : [{ role: 'user', content: 'Continue.' }] }
+}
+
+function scrubToolReferenceFields(block, rename) {
+  if (!block || typeof block !== 'object') return { block, changed: false }
+  if (
+    block.type === 'tool_addition' &&
+    block.tool?.type === 'tool_definition' &&
+    block.tool.definition &&
+    typeof block.tool.definition === 'object' &&
+    !Array.isArray(block.tool.definition) &&
+    !isAnthropicServerTool(block.tool.definition)
+  ) {
+    const def = block.tool.definition
+    let nextDef = def
+    let defChanged = false
+    if (typeof def.name === 'string') {
+      const name = rename(def.name, def)
+      if (name !== def.name) {
+        nextDef = { ...nextDef, name }
+        defChanged = true
+      }
+    }
+    if (typeof def.description === 'string') {
+      const description = scrubClientProse(def.description, { includeThirdPartyBrands: true })
+      if (description !== def.description) {
+        nextDef = { ...nextDef, description }
+        defChanged = true
+      }
+    }
+    if (defChanged) {
+      return { block: { ...block, tool: { ...block.tool, definition: nextDef } }, changed: true }
+    }
+    return { block, changed: false }
+  }
+  if (
+    (block.type === 'tool_addition' || block.type === 'tool_removal') &&
+    block.tool?.type === 'tool_reference' &&
+    typeof block.tool.name === 'string'
+  ) {
+    const name = rename(block.tool.name)
+    if (name !== block.tool.name) return { block: { ...block, tool: { ...block.tool, name } }, changed: true }
+  }
+  if (block.type === 'tool_result' && Array.isArray(block.content)) {
+    let changed = false
+    const content = block.content.map((inner) => {
+      if (inner?.type !== 'tool_reference' || typeof inner.tool_name !== 'string') return inner
+      const tool_name = rename(inner.tool_name)
+      if (tool_name === inner.tool_name) return inner
+      changed = true
+      return { ...inner, tool_name }
+    })
+    return changed ? { block: { ...block, content }, changed: true } : { block, changed: false }
+  }
+  if (block.type === 'tool_search_tool_result') {
+    let next = block
+    let changed = false
+    if (Array.isArray(block.tool_references)) {
+      const mapped = mapToolReferenceList(block.tool_references, rename)
+      if (mapped.changed) {
+        next = { ...next, tool_references: mapped.list }
+        changed = true
+      }
+    }
+    if (block.content && typeof block.content === 'object' && Array.isArray(block.content.tool_references)) {
+      const mapped = mapToolReferenceList(block.content.tool_references, rename)
+      if (mapped.changed) {
+        next = { ...next, content: { ...block.content, tool_references: mapped.list } }
+        changed = true
+      }
+    }
+    return changed ? { block: next, changed: true } : { block, changed: false }
+  }
+  return { block, changed: false }
 }
 
 function scrubMessage(message, rename) {
@@ -690,6 +1021,11 @@ function scrubMessage(message, rename) {
         changed = true
         return { ...block, name }
       }
+    }
+    const refs = scrubToolReferenceFields(block, rename)
+    if (refs.changed) {
+      changed = true
+      return refs.block
     }
     if (systemTurn) {
       const next = scrubTextBlock(block)
@@ -721,9 +1057,13 @@ export function composeToolNames(front = {}, hop = {}) {
  * blocks before persona or either hop. Caller billing is removed here unless
  * official passthrough is on; the project template writes its own.
  */
-export function toStandardAnthropicBody(body, { official = false, rewriteTools = true } = {}) {
-  const shaped = sanitizeAnthropicBody(stripCallerBilling(body), { preserveContentShape: false })
-  return scrubUpstreamClientBody(shaped, { official, rewriteTools })
+export function toStandardAnthropicBody(body, options = {}) {
+  const shaped = sanitizeAnthropicBody(stripCallerBilling(body), {
+    reuseCanonicalHistory: options.reuseCanonicalHistory === true && !isSmallTextTurn(body),
+  })
+  if (Array.isArray(shaped.tools)) shaped.tools = normalizeToolInputSchemas(shaped.tools)
+  applyMaxTokensCap(shaped)
+  return scrubUpstreamClientBody(shaped, options)
 }
 
 function stripBillingText(text) {

@@ -16,6 +16,52 @@ for file do
   COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST$file"
 done
 
+DATA_DIR="data"
+case ":$COMPOSE_FILE_LIST:" in
+  *":$ROOT/docker-compose.arm64.yml:"*|*":docker-compose.arm64.yml:"*)
+    DATA_DIR=".local/arm64/data"
+    ;;
+esac
+
+semver_ge() {
+  a="${1#v}"
+  b="${2#v}"
+  a="${a%%-*}"
+  b="${b%%-*}"
+  a1=$(printf '%s' "$a" | awk -F. '{print ($1+0)}')
+  a2=$(printf '%s' "$a" | awk -F. '{print ($2+0)}')
+  a3=$(printf '%s' "$a" | awk -F. '{print ($3+0)}')
+  b1=$(printf '%s' "$b" | awk -F. '{print ($1+0)}')
+  b2=$(printf '%s' "$b" | awk -F. '{print ($2+0)}')
+  b3=$(printf '%s' "$b" | awk -F. '{print ($3+0)}')
+  [ "$a1" -gt "$b1" ] && return 0
+  [ "$a1" -lt "$b1" ] && return 1
+  [ "$a2" -gt "$b2" ] && return 0
+  [ "$a2" -lt "$b2" ] && return 1
+  [ "$a3" -ge "$b3" ]
+}
+
+env_has_pg_config() {
+  [ -f .env ] || return 1
+  if grep -qE '^VM2API_DB_DRIVER=postgres([[:space:]]|$)' .env 2>/dev/null; then
+    return 0
+  fi
+  if grep -qE '^(DATABASE_URL|VM2API_DATABASE_URL)=.+' .env 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
+SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
+if [ -f "$DATA_DIR/kin.db" ] && ! env_has_pg_config && semver_ge "$TAG" "$PG_ONLY_MIN_VERSION"; then
+  echo "Refusing in-panel upgrade to $TAG on unmigrated SQLite ($DATA_DIR/kin.db)." >&2
+  echo "Target $TAG requires PostgreSQL 18 + Redis 8. Run on the host instead:" >&2
+  echo "  Migrate to PG18 + Redis 8: curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version $TAG" >&2
+  echo "  Keep SQLite ($SQLITE_LAST_TAG): curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
+  exit 78
+fi
+
 compose() {
   COMPOSE_FILE="$COMPOSE_FILE_LIST" env -u DOCKER_DEFAULT_PLATFORM docker compose \
     --project-directory "$ROOT" --project-name "$PROJECT" "$@"
@@ -29,14 +75,35 @@ probe() {
     const port = process.env.PORT || "8787"
     const base = `http://127.0.0.1:${port}`
     const key = process.env.KIN_API_KEY || process.env.VM2API_API_KEY || ""
+    const refill = Number(process.env.KIN_RATE_REFILL || 1)
+    const interval = Number.isFinite(refill) && refill > 0 ? Math.min(30000, Math.ceil(1000 / refill)) : 1000
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    let nextRequestAt = 0
+
     async function json(path) {
-      const res = await fetch(`${base}${path}`, {
-        headers: { Authorization: `Bearer ${key}` },
-        signal: AbortSignal.timeout(12000),
-      })
-      if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`)
-      const body = await res.json()
-      return body.data || body
+      for (let attempt = 0; ; attempt++) {
+        await sleep(Math.max(0, nextRequestAt - Date.now()))
+        nextRequestAt = Date.now() + interval
+        const res = await fetch(`${base}${path}`, {
+          headers: { Authorization: `Bearer ${key}` },
+          signal: AbortSignal.timeout(12000),
+        })
+        if (res.ok) {
+          const body = await res.json()
+          return body.data || body
+        }
+        const retryAfter = res.headers.get("retry-after")
+        await res.body?.cancel()
+        if (res.status !== 429 || attempt >= 3) throw new Error(`${path}: HTTP ${res.status}`)
+
+        const retryMs = retryAfter === null ? 0 : /^\d+$/.test(retryAfter)
+          ? Number(retryAfter) * 1000
+          : Date.parse(retryAfter) - Date.now()
+        const delay = Math.max(interval, 2000 * 2 ** attempt, Number.isFinite(retryMs) ? retryMs : 0)
+        if (delay > 30000) throw new Error(`${path}: HTTP 429; Retry-After exceeds the 30s probe retry limit`)
+        console.error(`${path}: HTTP 429; retrying in ${delay}ms`)
+        nextRequestAt = Date.now() + delay
+      }
     }
     function kernelHealthy(detail) {
       const kernel = detail.kernel
@@ -73,11 +140,118 @@ probe() {
   ' "$@"
 }
 
+source_staged_checkout_safe() (
+  staged=$(mktemp) || return 1
+  trap 'rm -f "$staged"' EXIT
+  git diff --cached --name-only --no-renames -z "$1" -- > "$staged" || return 1
+  [ ! -s "$staged" ] || xargs -0 git --literal-pathspecs diff --quiet "$1" "$2" -- < "$staged"
+)
+
+source_environment_checkout_safe() (
+  # Check every link, including links in directory targets, before checkout.
+  # The helper can only replay paths available through its project mount.
+  dir=$(pwd -P); base=$dir; rest=.env; hops=0
+  while [ -n "$rest" ]; do
+    part=${rest%%/*}
+    if [ "$part" = "$rest" ]; then rest=''; else rest=${rest#*/}; fi
+    case "$part" in
+      ''|.) continue ;;
+      ..) [ "$dir" != "$base" ] || return 1; dir=${dir%/*}; continue ;;
+    esac
+    entry="$dir/$part"
+    if [ -L "$entry" ]; then
+      git --literal-pathspecs diff --quiet "$1" "$2" -- "$entry" || return 1
+      hops=$((hops+1)); [ "$hops" -le 40 ] || return 1
+      link=$(readlink -- "$entry" && printf '.') || return 1
+      link=${link%?}
+      link=${link%?}
+      case "$link" in
+        "$base"/*) dir=$base; link=${link#"$base"/} ;;
+        "$base") dir=$base; link=. ;;
+        /*) return 1 ;;
+      esac
+      rest="$link${rest:+/$rest}"
+    elif [ -n "$rest" ]; then
+      target=$(git --literal-pathspecs ls-tree "$2" -- "$entry") || return 1
+      case "$target" in ''|'040000 '*) ;; *) return 1 ;; esac
+      dir=$entry
+    else
+      git --literal-pathspecs diff --quiet "$1" "$2" -- "$entry" || return 1
+    fi
+  done
+)
+
+# Tracked defaults that the panel rewrites at runtime. A plain checkout refuses to switch when the
+# operator edited one of them and the release changed it too, so set the edit aside, let the checkout
+# take the release version, then put the edit back (the loader merges new defaults over it).
+OPERATOR_CONFIG_FILES='src/config/routing.json src/config/intercept-rules.json src/config/distill-rules.json'
+
+operator_config_set_aside() {
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$f" ] && ! git diff --quiet -- "$f" && git diff --cached --quiet -- "$f" &&
+      ! git diff --quiet "$1" "$2" -- "$f" || continue
+    mkdir -p "$SOURCE_SNAPSHOT/operator-config/${f%/*}" &&
+      cp -p "$f" "$SOURCE_SNAPSHOT/operator-config/$f" &&
+      git checkout -- "$f" || return 1
+  done
+}
+
+operator_config_put_back() {
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$SOURCE_SNAPSHOT/operator-config/$f" ] || continue
+    cp -p "$SOURCE_SNAPSHOT/operator-config/$f" "$f" || return 1
+    echo "Kept the operator-modified $f; the release also changed it." >&2
+  done
+}
+
+operator_config_reset_to_index() {
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$SOURCE_SNAPSHOT/operator-config/$f" ] || continue
+    git checkout -- "$f" || return 1
+  done
+}
+
+finish_source_upgrade() {
+  status=$?
+  trap - EXIT
+  restored=yes
+  if [ "$status" -ne 0 ] && [ "$SOURCE_SWITCHED" = yes ] && [ "$RECREATE_ATTEMPTED" = no ]; then
+    if [ "$(git rev-parse HEAD)" != "$SOURCE_TARGET" ] ||
+       ! source_staged_checkout_safe "$SOURCE_TARGET" "$SOURCE_HEAD" ||
+       ! source_environment_checkout_safe "$SOURCE_TARGET" "$SOURCE_HEAD"; then
+      restored=no
+    else
+      operator_config_reset_to_index || restored=no
+      if [ "$restored" = no ]; then :
+      elif [ -n "$SOURCE_BRANCH" ]; then
+        [ "$(git rev-parse "refs/heads/$SOURCE_BRANCH")" = "$SOURCE_HEAD" ] &&
+          git checkout --no-overwrite-ignore "$SOURCE_BRANCH" || restored=no
+      else
+        git checkout --no-overwrite-ignore --detach "$SOURCE_HEAD" || restored=no
+      fi
+    fi
+    if [ "$restored" = yes ]; then
+      operator_config_put_back || restored=no
+    fi
+    if [ "$restored" = yes ]; then
+      if [ -f "$SOURCE_SNAPSHOT/env" ]; then cp -p "$SOURCE_SNAPSHOT/env" .env || restored=no
+      else rm -f .env || restored=no; fi
+    fi
+    if [ "$restored" = yes ]; then echo 'Restored the previous source checkout and .env.' >&2
+    else echo "Could not safely restore source; preserved snapshot: $SOURCE_SNAPSHOT" >&2; fi
+  fi
+  if [ "$status" -ne 0 ] && [ "$SOURCE_SWITCHED" = no ]; then
+    operator_config_put_back || restored=no
+  fi
+  [ "$restored" != yes ] || rm -rf "$SOURCE_SNAPSHOT"
+  exit "$status"
+}
+
 # Let the update request return before replacing its own HTTP server.
 sleep 2
 BASELINE=$(probe snapshot "$TAG")
 echo "Recording healthy slot kernels before upgrade: $BASELINE"
-if [ -d .git ]; then
+if [ -e .git ]; then
   if [ "$ARCH" = arm64 ]; then
     case ":$COMPOSE_FILE_LIST:" in
       *":$ROOT/docker-compose.arm64.yml:"*) ;;
@@ -87,32 +261,52 @@ if [ -d .git ]; then
   export GIT_TERMINAL_PROMPT=0
   command -v git >/dev/null || apk add --no-cache git >/dev/null
   git config --global --add safe.directory "$ROOT"
-  # History was rewritten once to drop build artifacts; --force lets old clones take the new tags.
-  git fetch --force --tags origin
-  # Routing and interception rules are tracked defaults but live operator config.
-  CONFIG_BACKUP=$(mktemp -d)
-  if [ -d src/config ]; then cp -a src/config "$CONFIG_BACKUP/config"; fi
-  restore_config() {
-    if [ -d "$CONFIG_BACKUP/config" ]; then
-      mkdir -p src/config
-      cp -a "$CONFIG_BACKUP/config/." src/config/
-    fi
-    rm -rf "$CONFIG_BACKUP"
-  }
-  if ! git checkout -f --detach "$TAG"; then
-    restore_config
+  SOURCE_HEAD=$(git rev-parse --verify HEAD)
+  SOURCE_BRANCH=$(git symbolic-ref -q --short HEAD || true)
+  SOURCE_SWITCHED=no
+  RECREATE_ATTEMPTED=no
+  SOURCE_SNAPSHOT=$(mktemp -d)
+  trap finish_source_upgrade EXIT
+  if [ -e .env ] || [ -L .env ]; then
+    [ -f .env ] && cp -pL .env "$SOURCE_SNAPSHOT/env" || exit 1
+  fi
+  # Resolve the requested upstream tag without replacing same-named local tags.
+  # Use the install's own remote (mirrors and forks); fall back to the official repository only without one.
+  SOURCE_REMOTE=$(git remote get-url origin 2>/dev/null || true)
+  [ -n "$SOURCE_REMOTE" ] || SOURCE_REMOTE=https://github.com/dofastted/vm2api.git
+  git fetch --no-tags "$SOURCE_REMOTE" "refs/tags/$TAG"
+  SOURCE_TARGET=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+  if ! git diff --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json ||
+     ! git diff --cached --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json; then
+    echo 'Release protocol specs have local changes; reconcile them before upgrading.' >&2
     exit 1
   fi
-  restore_config
-  chmod 755 bin/kin-* 2>/dev/null || true
-  grep -q '^!CHANGELOG.md$' .dockerignore 2>/dev/null || printf '\n!CHANGELOG.md\n' >> .dockerignore
+  source_staged_checkout_safe "$SOURCE_HEAD" "$SOURCE_TARGET" || { echo 'The target changes staged paths; reconcile the index before upgrading.' >&2; exit 1; }
+  source_environment_checkout_safe "$SOURCE_HEAD" "$SOURCE_TARGET" || { echo 'The target changes the active .env or its links.' >&2; exit 1; }
+  # Git carries non-conflicting operator changes. Clean defaults, including
+  # every protocol spec, must advance with the release instead of being copied back.
+  operator_config_set_aside "$SOURCE_HEAD" "$SOURCE_TARGET" || exit 1
+  git checkout --no-overwrite-ignore --detach "$SOURCE_TARGET"
+  SOURCE_SWITCHED=yes
+  operator_config_put_back || exit 1
   if [ "$ARCH" = amd64 ]; then
     case ":$COMPOSE_FILE_LIST:" in
       *":$ROOT/docker-compose.build.yml:"*) ;;
       *) COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST:$ROOT/docker-compose.build.yml" ;;
     esac
   fi
-  compose build vm2api
+  (
+    ignore=Dockerfile.dockerignore
+    [ "$ARCH" != arm64 ] || ignore=deploy/Dockerfile.arm64-control.dockerignore
+    if [ -f "${ignore%.dockerignore}" ] && [ -f .dockerignore ] && grep -Fqx '*.md' .dockerignore &&
+       ! grep -Fqx '!CHANGELOG.md' .dockerignore && [ ! -e "$ignore" ] && [ ! -L "$ignore" ]; then
+      (set -C; : > "$ignore") || exit 1
+      trap 'rm -f -- "$ignore"' EXIT
+      cat .dockerignore > "$ignore"
+      printf '\n!CHANGELOG.md\n' >> "$ignore"
+    fi
+    compose build vm2api
+  )
 else
   IMAGE_TAG=$TAG
   [ "$ARCH" != arm64 ] || IMAGE_TAG=$TAG-arm64
@@ -124,9 +318,74 @@ else
     printf '\nVM2API_IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
   fi
   compose pull vm2api
+  # Image upgrades do not refresh Compose files. Add only the bind missing
+  # from the effective configuration; leave operator files and mounts alone.
+  CONFIG=$(compose config --format json vm2api)
+  HAS_CRAG_BIND=$(printf '%s' "$CONFIG" | docker exec -i "$CONTAINER" node -e '
+    try {
+      const { volumes = [] } = JSON.parse(require("node:fs").readFileSync(0, "utf8")).services.vm2api
+      console.log(volumes.some(({ target }) => target === "/run/crag-host-machine-id") ? "yes" : "no")
+    } catch {
+      console.error("Could not inspect the vm2api Compose mounts")
+      process.exit(1)
+    }
+  ')
+  unset CONFIG
+  if [ "$HAS_CRAG_BIND" = no ]; then
+    # Keep the overlay on disk: Compose records its path for later panel upgrades.
+    CRAG_BIND_FILE=$(mktemp "$ROOT/.vm2api-crag-host-machine-id.XXXXXX")
+    cat > "$CRAG_BIND_FILE" <<'EOF'
+services:
+  vm2api:
+    volumes:
+      - type: bind
+        source: "${VM2API_CRAG_HOST_ID_FILE:-/etc/machine-id}"
+        target: /run/crag-host-machine-id
+        read_only: true
+        bind:
+          create_host_path: false
+EOF
+    chmod 0644 "$CRAG_BIND_FILE"
+    COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST:$CRAG_BIND_FILE"
+  fi
 fi
 
-compose up -d --no-deps --force-recreate vm2api
+# Protect existing SQLite deployments when upgrading to PG-capable releases:
+# do not let docker-compose.yml's default DATABASE_HOST flip an unmigrated kin.db onto PostgreSQL.
+if [ -f "$DATA_DIR/kin.db" ]; then
+  touch .env
+  if ! grep -qE '^(VM2API_DB_DRIVER|DATABASE_URL|VM2API_DATABASE_URL)=' .env; then
+    printf '\nVM2API_DB_DRIVER=sqlite\n' >> .env
+  fi
+fi
+
+resolve_stop_grace_seconds() {
+  raw="${VM2API_STOP_GRACE_SECONDS:-${VM2API_STOP_GRACE_PERIOD:-}}"
+  if [ -z "$raw" ] && [ -f .env ]; then
+    raw=$(awk -F= '/^[[:space:]]*(VM2API_STOP_GRACE_SECONDS|VM2API_STOP_GRACE_PERIOD)[[:space:]]*=/ {
+      val=substr($0, index($0, "=") + 1)
+      sub(/^[[:space:]]+/, "", val)
+      sub(/[[:space:]]*(#.*)?$/, "", val)
+      gsub(/^["'\'']|["'\'']$/, "", val)
+      last=val
+    } END { if (last != "") print last }' .env 2>/dev/null || true)
+  fi
+  raw="${raw%s}"
+  case "$raw" in
+    ''|*[!0-9]*) printf '45\n' ;;
+    *)
+      if [ "$raw" -gt 0 ]; then
+        printf '%s\n' "$raw"
+      else
+        printf '45\n'
+      fi
+      ;;
+  esac
+}
+
+STOP_GRACE_SECONDS=$(resolve_stop_grace_seconds)
+RECREATE_ATTEMPTED=yes
+compose up -d --no-deps --force-recreate -t "$STOP_GRACE_SECONDS" vm2api
 CURRENT_ID=$(docker inspect --format '{{.Id}}' "$CONTAINER")
 if [ "$CURRENT_ID" = "$PREVIOUS_ID" ]; then
   echo 'Compose did not replace the running control plane' >&2
@@ -137,7 +396,26 @@ fi
 attempt=0
 while [ "$attempt" -lt 45 ]; do
   if probe verify "$TAG" "$BASELINE"; then
-    [ -d .git ] || printf '%s\n' "${TAG#v}" > VERSION
+    [ -e .git ] || printf '%s\n' "${TAG#v}" > VERSION
+    # Sync pinned crag-debian13 OS assets into host-mounted share/os/crag-debian13 (#2784).
+    if [ "$ARCH" = amd64 ] && docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
+      if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fetch-payload.mjs --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
+        echo "Syncing crag-debian13 OS assets..."
+        if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fetch-payload.mjs --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned; then
+          echo "WARNING: crag-debian13 OS asset sync reported an error; retry via fetch-payload.mjs --crag-debian13" >&2
+        fi
+      fi
+    fi
+    # Sync CRAG kernel and native Claude Code across slots (hits local cache when
+    # the upgraded image already unpacked the pinned release) before fleet-services.
+    if ! docker exec "$CONTAINER" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then
+      echo "CRAG upgrade helper is not present in the control plane; skipping CRAG/Claude Code sync" >&2
+    elif [ "$ARCH" = amd64 ]; then
+      echo "Syncing CRAG kernel and native Claude Code across slots..."
+      if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api; then
+        echo "WARNING: CRAG/Claude Code slot sync reported an error; inspect per-slot state and retry via panel or update-crag.mjs" >&2
+      fi
+    fi
     # Slot payloads through the new server (it alone holds the cluster links):
     # local slots take the new kernel/cli-node files, node slots move onto a
     # rebuilt slot image, then every slot restarts kin-worker/kin-egress.
@@ -147,6 +425,12 @@ while [ "$attempt" -lt 45 ]; do
       echo "Slot refresh helper is not present in the control plane; retry after the next image update" >&2
     elif ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fleet-services.mjs; then
       echo "Slot payload/service refresh failed; inspect the per-slot report" >&2
+      exit 1
+    fi
+    if ! docker exec "$CONTAINER" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+      echo "VM maintenance helper is not present in the control plane; retry after the next image update" >&2
+    elif ! docker exec "$CONTAINER" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
+      echo "VM maintenance/disk remediation failed; inspect the per-VM report" >&2
       exit 1
     fi
     echo "Control plane restarted and verified at $TAG"

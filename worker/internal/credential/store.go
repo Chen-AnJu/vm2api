@@ -134,13 +134,13 @@ func (s *Store) Load() (Credential, map[string]any, error) {
 		return Credential{}, nil, errors.New("credentials oauth object is missing")
 	}
 	scopes := stringSlice(firstValue(oauth, "scopes", "scope"))
+	rawDocType := firstString(document, "type")
 	credential := Credential{
-		Type:         NormalizeType(firstString(document, "type")),
+		Type:         NormalizeType(rawDocType),
 		AccessToken:  firstString(oauth, "accessToken", "access_token"),
 		RefreshToken: firstString(oauth, "refreshToken", "refresh_token"),
 		ExpiresAt:    normalizeExpiry(firstValue(oauth, "expiresAt", "expires_at")),
 		Generation:   firstInt64(oauth, "kinGeneration", "kin_generation", "_token_version"),
-		Email:        firstString(oauth, "email", "emailAddress", "email_address"),
 		AccountUUID:  firstString(oauth, "accountUuid", "account_uuid"),
 		OrgUUID:      firstString(oauth, "orgUuid", "org_uuid", "organization_uuid"),
 		Scopes:       scopes,
@@ -149,17 +149,16 @@ func (s *Store) Load() (Credential, map[string]any, error) {
 	if typed := firstString(oauth, "type"); typed != "" && credential.Type == TypeOAuth {
 		credential.Type = NormalizeType(typed)
 	}
-	if api := nestedMap(document, "anthropicApiKey"); api != nil {
-		if key := firstString(api, "apiKey", "api_key"); key != "" {
-			credential.Type = TypeAPIKey
-			credential.APIKey = key
-			credential.AccessToken = key
-			credential.BaseURL = firstString(api, "baseUrl", "base_url")
-			if credential.Email == "" {
-				credential.Email = firstString(api, "email")
-			}
-			if credential.AuthScheme == "" {
-				credential.AuthScheme = firstString(api, "authScheme", "auth_scheme")
+	if rawDocType == "" || NormalizeType(rawDocType) == TypeAPIKey {
+		if api := nestedMap(document, "anthropicApiKey"); api != nil {
+			if key := firstString(api, "apiKey", "api_key"); key != "" {
+				credential.Type = TypeAPIKey
+				credential.APIKey = key
+				credential.AccessToken = key
+				credential.BaseURL = firstString(api, "baseUrl", "base_url")
+				if credential.AuthScheme == "" {
+					credential.AuthScheme = firstString(api, "authScheme", "auth_scheme")
+				}
 			}
 		}
 	}
@@ -188,16 +187,23 @@ func (s *Store) Save(credential Credential, document map[string]any) (Credential
 	credential.AuthScheme = NormalizeAuthScheme(credential.AuthScheme, credential.Type)
 	document["type"] = credential.Type
 	document["authScheme"] = credential.AuthScheme
+	// Email stays on the control plane; never persist it inside the VM credential file.
+	stripEmailFields(document)
 	if credential.IsAPIKey() {
 		api := nestedMap(document, "anthropicApiKey")
 		if api == nil {
 			api = make(map[string]any)
 			document["anthropicApiKey"] = api
 		}
+		stripEmailFields(api)
 		api["apiKey"] = credential.Token()
+		delete(api, "api_key")
 		if credential.BaseURL != "" {
 			api["baseUrl"] = credential.BaseURL
+		} else {
+			delete(api, "baseUrl")
 		}
+		delete(api, "base_url")
 		delete(document, "claudeAiOauth")
 		currentGeneration := firstInt64(document, "kinGeneration", "kin_generation", "_token_version")
 		if credential.Generation <= currentGeneration {
@@ -217,12 +223,16 @@ func (s *Store) Save(credential Credential, document map[string]any) (Credential
 		}
 		return credential, nil
 	}
+	delete(document, "anthropicApiKey")
 	oauth := nestedMap(document, "claudeAiOauth")
 	if oauth == nil {
 		oauth = make(map[string]any)
 		document["claudeAiOauth"] = oauth
 	}
-	currentGeneration := firstInt64(oauth, "kinGeneration", "kin_generation", "_token_version")
+	currentGeneration := max(
+		firstInt64(oauth, "kinGeneration", "kin_generation", "_token_version"),
+		firstInt64(document, "kinGeneration", "kin_generation", "_token_version"),
+	)
 	if credential.Generation <= currentGeneration {
 		credential.Generation = currentGeneration + 1
 	}
@@ -230,32 +240,41 @@ func (s *Store) Save(credential Credential, document map[string]any) (Credential
 		credential.Generation = now
 	}
 	oauth["accessToken"] = credential.AccessToken
+	delete(oauth, "access_token")
 	if NormalizeType(credential.Type) == TypeOfficialSetupToken {
 		delete(oauth, "refreshToken")
+		delete(oauth, "refresh_token")
 		credential.RefreshToken = ""
 	} else if credential.RefreshToken != "" {
 		oauth["refreshToken"] = credential.RefreshToken
+		delete(oauth, "refresh_token")
 	} else if NormalizeType(credential.Type) == TypeSetupToken {
 		delete(oauth, "refreshToken")
+		delete(oauth, "refresh_token")
 	}
 	if credential.ExpiresAt > 0 {
 		oauth["expiresAt"] = credential.ExpiresAt
+		delete(oauth, "expires_at")
 	}
 	oauth["kinGeneration"] = credential.Generation
-	if credential.Email != "" {
-		oauth["email"] = credential.Email
-	}
+	stripEmailFields(oauth)
 	if credential.AccountUUID != "" {
 		oauth["accountUuid"] = credential.AccountUUID
+		delete(oauth, "account_uuid")
 	}
 	if credential.OrgUUID != "" {
 		oauth["orgUuid"] = credential.OrgUUID
+		delete(oauth, "org_uuid")
+		delete(oauth, "organization_uuid")
 	}
 	if len(credential.Scopes) > 0 {
 		oauth["scopes"] = credential.Scopes
+		delete(oauth, "scope")
 	}
 	if t := NormalizeType(credential.Type); t == TypeSetupToken || t == TypeOfficialSetupToken {
 		oauth["type"] = t
+	} else {
+		delete(oauth, "type")
 	}
 
 	document["kinGeneration"] = credential.Generation
@@ -339,6 +358,15 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 		_ = directory.Close()
 	}
 	return nil
+}
+
+func stripEmailFields(values map[string]any) {
+	if values == nil {
+		return
+	}
+	delete(values, "email")
+	delete(values, "emailAddress")
+	delete(values, "email_address")
 }
 
 func nestedMap(document map[string]any, key string) map[string]any {
@@ -475,7 +503,6 @@ func DecodeImport(reader io.Reader, maxBytes int64) (Credential, error) {
 			APIKey:      apiKey,
 			AccessToken: apiKey,
 			BaseURL:     strings.TrimSpace(payload.BaseURL),
-			Email:       strings.TrimSpace(payload.Email),
 			AccountUUID: strings.TrimSpace(payload.AccountUUID),
 			OrgUUID:     strings.TrimSpace(payload.OrgUUID),
 			AuthScheme:  NormalizeAuthScheme(payload.AuthScheme, TypeAPIKey),
@@ -486,7 +513,6 @@ func DecodeImport(reader io.Reader, maxBytes int64) (Credential, error) {
 		AccessToken:  strings.TrimSpace(payload.AccessToken),
 		RefreshToken: strings.TrimSpace(payload.RefreshToken),
 		ExpiresAt:    expiry,
-		Email:        strings.TrimSpace(payload.Email),
 		AccountUUID:  strings.TrimSpace(payload.AccountUUID),
 		OrgUUID:      strings.TrimSpace(payload.OrgUUID),
 		Scopes:       payload.Scopes,
