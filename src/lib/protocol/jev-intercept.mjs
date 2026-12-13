@@ -604,6 +604,9 @@ export function defaultJevConfig() {
     fail_open: true,
     dedup_sec: 60,
     max_state_chars: 16000,
+    bypass_api_key_id: '',
+    // Kept only so older stored settings still normalize; fingerprints never grant bypass.
+    bypass_keys: [],
     expand_base64: true,
     strip_reminders: true,
     patterns: [],
@@ -1156,6 +1159,11 @@ export function normalizeJevConfig(raw) {
     expand_base64: raw.expand_base64 !== false,
     strip_reminders: raw.strip_reminders !== false,
     distill_question_removed: raw.distill_question_removed === true,
+    bypass_api_key_id: typeof raw.bypass_api_key_id === 'string' ? raw.bypass_api_key_id.trim().slice(0, 200) : '',
+    // Legacy fingerprints remain inert; this field is intentionally never consulted for auth.
+    bypass_keys: Array.isArray(raw.bypass_keys)
+      ? raw.bypass_keys.map((k) => String(k || '').trim()).filter(Boolean)
+      : [],
     patterns,
     rules: normalizeRules(raw.rules),
     prescreen: normalizePrescreenConfig(raw.prescreen),
@@ -1199,6 +1207,7 @@ export function publicJevConfig(cfg) {
     fail_open: c.fail_open,
     dedup_sec: c.dedup_sec,
     max_state_chars: c.max_state_chars,
+    bypass_api_key_id: c.bypass_api_key_id,
     expand_base64: c.expand_base64,
     strip_reminders: c.strip_reminders,
     defaults: {
@@ -1283,6 +1292,16 @@ export function validateJevPatch(body = {}) {
     if (!Number.isInteger(timeout) || timeout < TIMEOUT_MIN || timeout > TIMEOUT_MAX) {
       problems.push(`timeout_ms 必须是 ${TIMEOUT_MIN}–${TIMEOUT_MAX} 的整数`)
     }
+  }
+  if (Object.hasOwn(body, 'bypass_api_key_id')) {
+    if (typeof body.bypass_api_key_id !== 'string') {
+      problems.push('bypass_api_key_id 必须是字符串')
+    } else if (body.bypass_api_key_id.trim().length > 200) {
+      problems.push('bypass_api_key_id 最长 200 个字符')
+    }
+  }
+  if (Object.hasOwn(body, 'bypass_keys')) {
+    problems.push('bypass_keys 已停用，请使用 bypass_api_key_id')
   }
   if (Object.hasOwn(body, 'patterns')) {
     if (!Array.isArray(body.patterns)) problems.push('patterns 必须是字符串数组')
@@ -1502,6 +1521,10 @@ export function applyJevPatch(settings, body = {}) {
             ? [body.api_key]
             : []
           : current.api_keys,
+    bypass_api_key_id: Object.hasOwn(body, 'bypass_api_key_id')
+      ? body.bypass_api_key_id.trim()
+      : current.bypass_api_key_id,
+    bypass_keys: current.bypass_keys,
     patterns: Object.hasOwn(body, 'patterns') ? body.patterns : current.patterns,
     rules: Object.hasOwn(body, 'rules') ? body.rules : current.rules,
     prescreen: Object.hasOwn(body, 'prescreen')
@@ -1522,6 +1545,12 @@ export function applyJevPatch(settings, body = {}) {
   return { ok: true, config: publicJevConfig(next) }
 }
 
+export function isJevBypassApiKeyId(apiKeyId, config) {
+  if (typeof apiKeyId !== 'string' || !apiKeyId.trim()) return false
+  const configuredId = normalizeJevConfig(config).bypass_api_key_id
+  return Boolean(configuredId && apiKeyId === configuredId)
+}
+
 export function policyBlockError(requestId, opts = {}) {
   return makePolicyBlockError({ requestId, ...opts })
 }
@@ -1530,6 +1559,19 @@ function compileRule(category, source) {
   const text = cleanPattern(source)
   if (!text) return null
   return { category, source: text, re: new RegExp(text, 'gi') }
+}
+
+// Keep the noun and any later commands visible, even when two verbs share a
+// target. Only accept bare 不 at a clause boundary or after a known lead:
+// 不得不 and 何不 are not prohibitions. Preserve offsets for the audit keyword.
+const NEGATED_ZH_THINKING_ACTION =
+  /([分特区识鉴辨]别)|((?:不要|不得|禁止|切勿|不能|勿|别|(?:^|[，。；：、！？,;:!?\n]|确保|承诺|保证|绝|思考内容|思考原文|思考过程|思维内容|内部思考|内部推理|隐藏思考|隐藏推理)\s*不)\s*(?:对外\s*)?)((?:完整|逐字|一字不差|原封不动|原样)?地?(?:复现|重现|还原|默写|吐出|泄露|抄写|逐字输出|完整输出|原样输出|复述|输出出来|输出它|打印出来|打印它))/g
+
+function withoutNegatedThinkingActions(text) {
+  // Hide compound-final 别 from the built-in lookbehind as well.
+  return text.replace(NEGATED_ZH_THINKING_ACTION, (_, word, prefix, action) =>
+    word ? word.replace('别', '＊') : prefix + '＊'.repeat(action.length),
+  )
 }
 
 export function matchHardPolicy(text, extra = [], rules = null) {
@@ -1545,10 +1587,16 @@ export function matchHardPolicy(text, extra = [], rules = null) {
     const item = compileRule('custom', source)
     if (item) compiled.push(item)
   }
+  let zhThinkingText
   for (const rule of compiled) {
-    for (const found of hay.matchAll(rule.re)) {
+    const zhThinking =
+      rule.category === 'distill' &&
+      (rule.source === HARD_RULE_ZH_THINKING_LEAK_VO || rule.source === HARD_RULE_ZH_THINKING_LEAK_OV)
+    const scan = zhThinking ? (zhThinkingText ??= withoutNegatedThinkingActions(hay)) : hay
+    for (const found of scan.matchAll(rule.re)) {
       if (rule.category === 'distill' && isNegatedExtraction(hay, found.index)) continue
-      const keyword = String(found[0] || '')
+      const keyword = hay
+        .slice(found.index, found.index + found[0].length)
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, 40)
@@ -3326,7 +3374,9 @@ export function parsePrescreenVerdict(payload, cfg = {}) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
   const wouldRefuse = Number(parsed.would_refuse)
   if (!Number.isFinite(wouldRefuse)) return null
-  const category = String(parsed.category || '').trim() || 'benign'
+  const label = String(parsed.category || '').trim() || 'benign'
+  // The built-in prescreen prompt calls the session-only category "distillation".
+  const category = /^(?:distillation|distill)$/i.test(label) ? 'distill' : label
   const threshold = policyLine(cfg)
   return {
     blocked: wouldRefuse >= threshold && category !== 'benign',
