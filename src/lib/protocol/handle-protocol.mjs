@@ -21,9 +21,11 @@ import {
   isContentPolicyErrorCode,
   isUpstreamRefusal,
   isUpstreamSessionBlockReason,
+  inboundRefusalDeviceId,
   refusalAuditIdentity,
   refusalPreview,
   refusalSessionId,
+  requestTrustsInboundDevice,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
@@ -266,6 +268,7 @@ import {
   applyCacheTtlToUsage,
   cacheTtlFromRouting,
   cacheBreakpointsFromRoutingFile,
+  ensureRollingMessageTailBreakpoint,
   pinConversationCacheTtl,
   repairCacheBreakpoints,
   resolveCacheTtl,
@@ -890,18 +893,23 @@ export function createHandleProtocol(deps) {
       ? logBag.risk_upstream_reason || logBag.risk_upstream_400_reason || ''
       : ''
     const policyRefusal = Boolean(effectiveRiskReason)
+    const provider = logBag.protocol?.startsWith('openai.')
+      ? 'OpenAI'
+      : logBag.protocol === 'google.gemini'
+        ? ''
+        : 'Anthropic'
     const mapped = policyRefusal
       ? upstreamRiskClientError(
           effectiveRiskReason,
           logBag.risk_request_id,
           logBag._riskPolicy || null,
           logBag._riskPunishment,
-          { expiresAt: logBag._riskExpiresAt || '' },
+          { expiresAt: logBag._riskExpiresAt || '', provider },
         )
       : strictPassthrough
-        ? passthroughUpstreamError(result?.status || 503, result?.body, result?.headers || {})
+        ? passthroughUpstreamError(result?.status || 503, result?.body, result?.headers || {}, { provider })
         : rewritePoolErrorForClient(
-            mapUpstreamError(result?.status || 503, result?.body, result?.headers || {}),
+            mapUpstreamError(result?.status || 503, result?.body, result?.headers || {}, { provider }),
             result?.body,
           )
     if (mapped.body.error.code === ErrorCode.POOL_OVERLOADED && result?.poolReason === 'subagent_limit') {
@@ -1602,11 +1610,21 @@ export function createHandleProtocol(deps) {
     logBag.requested_model = inbound?.model || effectiveRouteModel || null
     logBag.stream = protocol === 'google.gemini' ? effectiveRouteStream : isClientStream(inbound, req.headers)
     logBag.has_tools = Array.isArray(inbound?.tools) && inbound.tools.length > 0
-    const auditIdentity = refusalAuditIdentity({ inbound, headers: req.headers, principal: riskPrincipal(req) })
+    const auditIdentity = refusalAuditIdentity({
+      inbound,
+      headers: req.headers,
+      principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
+    })
     logBag.session_id = sessionIdForLog(
       auditIdentity.sessionId || extractCallerSession({ inbound, headers: req.headers }),
     )
-    logBag.inbound_device_id = sessionIdForLog(auditIdentity.deviceId)
+    // Logs keep the raw inbound device even for a relay key; only risk identity drops it.
+    logBag.inbound_device_id = sessionIdForLog(
+      auditIdentity.deviceTrusted === false
+        ? inboundRefusalDeviceId({ inbound, headers: req.headers })
+        : auditIdentity.deviceId,
+    )
     const inboundReasoningEffort = reasoningEffortOf(inbound)
     logBag.reasoning_effort = inboundReasoningEffort
     emitRequestPhase(logCtx.request_id, {
@@ -2665,6 +2683,7 @@ export function createHandleProtocol(deps) {
         requestLog,
         lifecycleTracker: deps.lifecycleTracker || null,
         slotRegistry: deps.slotRegistry || null,
+        attemptsRepo: deps.getAttemptsRepo?.() || null,
       }
       // Pre-dispatch JEV has already run before slot admission (zero Phase-3 inversion).
       if (protocol === 'anthropic.messages') {
@@ -3330,8 +3349,16 @@ export function createHandleProtocol(deps) {
         }
       }
       if (!apiOfficialPassthrough && !requestContext && !apiGemini) {
+        const apiCacheLimit = Number(getRouting()?.compatibility?.cache_control_limit) || 4
+        if (!attemptPreserveCaller) {
+          attemptBody = ensureRollingMessageTailBreakpoint(attemptBody, {
+            ttl: requestedCacheTtl,
+            limit: apiCacheLimit,
+            requireMultiTurn: true,
+          })
+        }
         attemptBody = repairCacheBreakpoints(attemptBody, {
-          limit: Number(getRouting()?.compatibility?.cache_control_limit) || 4,
+          limit: apiCacheLimit,
           fallbackTtl: requestedCacheTtl,
           fillMissing: !attemptPreserveCaller,
         })
@@ -5856,6 +5883,7 @@ export function createHandleProtocol(deps) {
       body,
       headers: req.headers,
       principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
     })
     const searchRiskState = await resolveHandleRiskState()
     if (
@@ -6247,6 +6275,7 @@ export function createHandleProtocol(deps) {
         body,
         headers: req.headers,
         principal: riskPrincipal(req),
+        trustDevice: requestTrustsInboundDevice(req),
       })
       const imagesRiskState = await resolveHandleRiskState()
       if (
@@ -6338,6 +6367,7 @@ export function createHandleProtocol(deps) {
       body,
       headers: req.headers,
       principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
     })
     const imagesRiskState = await resolveHandleRiskState()
     if (
