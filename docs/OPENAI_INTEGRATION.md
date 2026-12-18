@@ -2,7 +2,7 @@
 
 适用对象：需要把现有 vm2api 服务接入网站、后端程序、聊天客户端或其他 AI 应用的开发者。
 
-核查日期：2026 年 11 月 16 日，America/Los_Angeles。核查的线上版本：`v1.4.104`。
+核查日期：2026 年 12 月 17 日，America/Los_Angeles。核查的线上版本：`v2.0.226`。
 
 > 本文接入的是 **vm2api 提供的 OpenAI 兼容接口**，不是直接接入 OpenAI 官方计费 API。上游使用当前服务配置的 ChatGPT / Codex 订阅槽。客户端使用 vm2api 签发的调用密钥，不需要也不应拿到订阅账号的密码、Cookie 或 OAuth 令牌。
 >
@@ -57,7 +57,7 @@ ChatGPT 订阅额度、vm2api 为调用密钥配置的额度，以及 OpenAI 官
 ```bash
 export VM2API_BASE_URL='https://vm2api.neefast.com/v1'
 export VM2API_API_KEY='替换为管理员签发的调用密钥'
-export VM2API_TEXT_MODEL='gpt-6.1-sol'
+export VM2API_TEXT_MODEL='gpt-6.3-astra'
 export VM2API_IMAGE_MODEL='gpt-image-2.6-flare'
 ```
 
@@ -78,9 +78,9 @@ curl --fail-with-body --silent --show-error \
 
 | 类型 | 模型 ID |
 | --- | --- |
-| 文本 | `gpt-6.1-sol`、`gpt-6.1-terra` |
-| 文本 | `gpt-6-sol`、`gpt-6-luna`、`gpt-6-astra` |
-| 文本 | `gpt-5.5`、`gpt-5.4`、`gpt-5.4-mini`、`gpt-5.3-codex` |
+| 文本（主力） | `gpt-6.3-astra`、`gpt-6.2-astra`、`gpt-6.2-sol` |
+| 文本（常规） | `gpt-6.1-sol`、`gpt-6.1-terra`、`gpt-6-astra`、`gpt-6-luna` |
+| 文本（Fast 优先档） | 以上各模型在面板开启 `expose_fast` 后对应暴露 `*-fast` 别名（以 `/v1/models` 实际返回为准） |
 | 生图 | `gpt-image-2.6-flare`、`gpt-image-2.6-sunburst` |
 
 这是核查时的**网关目录快照**，不是 OpenAI 全部模型目录，也不是模型性能排名。管理员目录不保证与每把用户密钥看到的目录相同；升级、权限及模型策略调整后，应重新请求 `/v1/models`。
@@ -526,9 +526,9 @@ curl --fail-with-body --silent --show-error \
 
 ## 14. 文档依据与维护
 
-- 本次线上只读核查：`v1.4.104`，`GET /v1/models` 返回成功，公开 HTTPS `/health` 返回成功。
-- 已检查部署代码中的 Images 路由、模型目录、图片编辑上传处理及 Chat / Responses 图片兼容转换。
-- 本地仓库的 `VERSION` 为 `1.4.053`；本指南中的线上开放模型列表来自运行中的服务，不是拿本地版本号推断。
-- 项目协议参考：[API.md](API.md)。部署与反代参考：[DEPLOY.md](DEPLOY.md)。管理员接口参考：[PANEL_API.md](PANEL_API.md)。
+- 本次线上核查：`v2.0.226`（纯 Rust 零 Node 网关 + `kin-codex-kernel 0.5.20`），`GET /v1/models` 与公开 HTTPS `/health` 均返回成功。
+- 已核对当前仓库中的 Images 路由、模型目录、图片编辑上传处理及 Chat / Responses 图片兼容转换（含共享 Codex 内核按 `vm_id` 寻址修复）。
+- 本地仓库与线上版本已同步对齐至 `2.0.226`；本指南中的开放模型列表以运行中的服务策略为准。
+- 目录总览：[docs/README.md](README.md)。版本变更：[CHANGELOG.md](../CHANGELOG.md)。部署模板：[deploy/env.example](deploy/env.example)。
 
 服务版本、域名、鉴权方式或模型策略变化后，应重新核对本文。迁移到 OpenAI 官方 API 或其他兼容服务时，需要使用目标服务的密钥、计费和模型目录，重新验证参数与功能；不能默认更换 Base URL 后所有 vm2api 扩展仍然可用。
